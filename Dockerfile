@@ -12,4 +12,9 @@ RUN wget -q --show-progress -O /workspace/stable-diffusion-webui-forge/models/Co
 RUN wget -q --show-progress -O /workspace/stable-diffusion-webui-forge/models/ControlNet/depth_xl.safetensors \
     "https://huggingface.co"
 
+COPY rp_handler.py /rp_handler.py
+
 ENV MODEL_NAME="juggernautXL.safetensors"
+
+CMD ["python3", "-u", "/start.sh"]
+
