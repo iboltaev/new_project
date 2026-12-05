@@ -1,19 +1,15 @@
 name: Build and Push Docker Image
+on: [push]
 
-on:
-  push:
-    branches: [ "main" ]
-  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Log in to GitHub Container Registry
@@ -28,4 +24,4 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/forge-nsfw:latest
+          tags: ghcr.io/${{ github.repository_owner }}/comfyui:v1
