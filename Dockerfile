@@ -1,20 +1,22 @@
-FROM ashleykleynhans/runpod-worker-forge:latest
+FROM runpod/worker-comfyui:5.1.0-base
 
-RUN mkdir -p /workspace/stable-diffusion-webui-forge/models/Stable-diffusion \
-    && mkdir -p /workspace/stable-diffusion-webui-forge/models/ControlNet
+WORKDIR /comfyui
 
-# 1. Основная модель
-RUN wget -q --show-progress -O /workspace/stable-diffusion-webui-forge/models/Stable-diffusion/juggernautXL.safetensors \
-    "https://huggingface.co"
+ENV HF_HOME=/runpod-volume/hf_cache
 
-# 2. ControlNet OpenPose (поза)
-RUN wget -q --show-progress -O /workspace/stable-diffusion-webui-forge/models/ControlNet/openpose_xl.safetensors \
-    "https://huggingface.co"
+ARG GH_HOST=github.com
+ARG REPO_OWNER=kijai
+ARG REPO_NAME=ComfyUI-Florence2
 
-# 3. ControlNet Depth (комната)
-RUN wget -q --show-progress -O /workspace/stable-diffusion-webui-forge/models/ControlNet/depth_xl.safetensors \
-    "https://huggingface.co"
+RUN git clone "https://${GH_HOST}/${REPO_OWNER}/${REPO_NAME}.git" "/comfyui/custom_nodes/${REPO_NAME}" && \
+    pip install --no-cache-dir -r "/comfyui/custom_nodes/${REPO_NAME}/requirements.txt"
 
-# Говорим встроенному скрипту при запуске сразу грузить в видеопамять нашу модель
-ENV MODEL_NAME="juggernautXL.safetensors"
+RUN printf "runpod:\n\
+  base_path: /runpod-volume/\n\
+  diffusion_models: models/diffusion_models/\n\
+  unet: models/diffusion_models/\n\
+  vae: models/vae/\n\
+  text_encoders: models/text_encoders/\n\
+  clip: models/text_encoders/\n\
+  LLM: models/LLM/\n" > /comfyui/extra_model_paths.yaml
 
