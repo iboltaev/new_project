@@ -13,10 +13,9 @@ RUN git clone "https://${GH_HOST}/${REPO_OWNER}/${REPO_NAME}.git" "/comfyui/cust
 
 RUN printf "runpod:\n\
   base_path: /runpod-volume/\n\
-  diffusion_models: models/diffusion_models/\n\
-  unet: models/diffusion_models/\n\
+  diffusion_models: models/unet/\n\
+  unet: models/unet/\n\
   vae: models/vae/\n\
-  text_encoders: models/text_encoders/\n\
-  clip: models/text_encoders/\n\
+  text_encoders: models/clip/\n\
+  clip: models/clip/\n\
   LLM: models/LLM/\n" > /comfyui/extra_model_paths.yaml
-
