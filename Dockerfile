@@ -3,7 +3,7 @@ FROM runpod/worker-comfyui:5.2.0-base
 WORKDIR /comfyui
 
 RUN printf "runpod:\n\
-  base_path: /runpod-volume/\n\
+  base_path: /workspace/\n\
   diffusion_models: models/unet/\n\
   unet: models/unet/\n\
   vae: models/vae/\n\
