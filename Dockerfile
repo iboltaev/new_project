@@ -8,4 +8,5 @@ RUN printf "runpod:\n\
   unet: models/unet/\n\
   vae: models/vae/\n\
   text_encoders: models/clip/\n\
-  clip: models/clip/\n" > /comfyui/extra_model_paths.yaml
+  clip: models/clip/\n\
+  loras: models/loras/\n" > /comfyui/extra_model_paths.yaml
