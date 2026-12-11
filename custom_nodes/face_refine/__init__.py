@@ -16,13 +16,14 @@
 
 Поэтому цикл на Python: для каждого лица - свой conditioning и свой sample().
 
-Детектор - YuNet (opencv), т.к. на отрендеренных сценах он даёт score
-0.83-0.92, тогда как MediaPipe там не работает. opencv-python и
-onnxruntime-gpu уже есть в образе (тянутся с comfyui_controlnet_aux).
+Детектор - YuNet (opencv): на отрендеренных сценах он даёт score 0.83-0.92.
+opencv-python и onnxruntime-gpu уже есть в образе (тянутся с
+comfyui_controlnet_aux).
 
-Кодирование текста НЕ дублируется: вызывается штатный
-TextEncodeQwenImageEditPlus.execute(), поэтому поведение (llama_template,
-"Picture 1: <|vision_start|>...", reference-latents) идентично ноде из ядра.
+Нода написана на LEGACY API (INPUT_TYPES/RETURN_TYPES/FUNCTION) - он одинаков
+во всех версиях ComfyUI и не тянет за собой comfy_api. Импорты comfy_extras
+делаются внутри execute(), чтобы падение импорта не блокировало регистрацию
+ноды (иначе ComfyUI пишет "IMPORT FAILED" и нода просто не появляется).
 """
 
 import math
@@ -30,16 +31,6 @@ import os
 
 import numpy as np
 import torch
-
-import comfy.sample
-import comfy.utils
-import node_helpers
-from comfy_api.latest import ComfyExtension, io
-
-# Штатная нода Qwen - используем её же, чтобы не расходились шаблон промпта
-# и способ кодирования reference-latent.
-from comfy_extras.nodes_qwen import TextEncodeQwenImageEditPlus
-from comfy_extras.nodes_flux import FluxKontextMultiReferenceLatentMethod
 
 # Где искать модель детектора: том (основной путь) или папка ноды.
 DETECTOR_PATHS = [
@@ -123,17 +114,39 @@ def _is_duplicate(box, found):
     return False
 
 
-def _crop_square(image, face, expand, min_side):
-    """Квадратный кроп вокруг лица. Возвращает (кроп, left, top, side)."""
+def _crop_square(image, face, expand, min_side, src_width, scene_width):
+    """Квадратный кроп вокруг лица. Возвращает (кроп, left, top, side).
+
+    ВАЖНО: min_side задан в пикселях ИСХОДНИКА, а не сцены. Масштаб
+    сцены относительно исходника = scene_width / src_width, поэтому
+    min_side умножается на него. Иначе кроп в 1.7 раза меньше нужного,
+    и refine-патч потом ужимается с 1024 в 200 px (x5.1) - получается мыло
+    и размытые руки.
+    """
     _, h, w, _ = image.shape
     side = int(max(face["width"], face["height"]) * expand)
-    side = max(side, int(min_side))
+    min_px = int(min_side * (w / float(src_width))) if src_width else int(min_side)
+    side = max(side, min_px)
     side = min(side, min(h, w))
     cx = int(face["x"] + face["width"] / 2)
     cy = int(face["y"] + face["height"] / 2)
     left = max(0, min(cx - side // 2, w - side))
     top = max(0, min(cy - side // 2, h - side))
     return image[:, top:top + side, left:left + side, :], left, top, side
+
+
+def _unwrap(out):
+    """Достать conditioning из результата execute().
+
+    Штатные ноды возвращают io.NodeOutput, внутри которого лежит
+    args = (conditioning,), а conditioning - это СПИСОК словарей.
+    Нужно вернуть сам список, а не словарь.
+    """
+    if hasattr(out, "args"):
+        out = out.args
+    if isinstance(out, (tuple, list)) and len(out) == 1:
+        out = out[0]
+    return out
 
 
 def _feather_mask(side, feather, device, dtype):
@@ -152,59 +165,96 @@ def _feather_mask(side, feather, device, dtype):
     return m
 
 
-class FaceRefine(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(
-            node_id="FaceRefine",
-            display_name="Face Refine (Qwen)",
-            category="image/retouch",
-            description=("Detect faces on the rendered scene, refine each one with Qwen and "
-                         "paste the result back. One sampling pass per face."),
-            inputs=[
-                io.Model.Input("model", tooltip="Patched model (after ModelSamplingAuraFlow/CFGNorm)."),
-                io.Clip.Input("clip", tooltip="Qwen text encoder."),
-                io.Vae.Input("vae", tooltip="VAE."),
-                io.Image.Input("image", tooltip="Rendered scene."),
-                io.String.Input("prompt", multiline=True, dynamic_prompts=True,
-                                default=("Turn this image into a photorealistic photograph of the same person. "
-                                         "Keep the same face, the same expression, the same pose and the same "
-                                         "camera angle. Make the skin, the hair and the eyes realistic and "
-                                         "detailed. Keep the image clean and free of grain, noise or artifacts."),
-                                tooltip="Prompt for the face refinement."),
-                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff,
-                             tooltip="Seed for the refinement passes."),
-                io.Int.Input("steps", default=4, min=1, max=100, tooltip="Sampling steps per face."),
-                io.Float.Input("cfg", default=1.0, min=0.0, max=100.0, tooltip="CFG."),
-                io.Float.Input("refine_megapixels", default=1.0, min=0.1, max=8.0,
-                               tooltip="Resolution the face crop is refined at."),
-                io.Float.Input("crop_expand", default=3.0, min=1.0, max=10.0,
-                               tooltip="Crop side as a multiple of the face size."),
-                io.Int.Input("crop_min", default=200, min=16, max=4096,
-                             tooltip="Minimum crop side, pixels."),
-                io.Int.Input("feather", default=24, min=0, max=512,
-                             tooltip="Feathering of the pasted patch, pixels."),
-                io.Float.Input("min_confidence", default=0.4, min=0.0, max=1.0,
-                               tooltip="Minimum detector confidence. 0.4 отсекает ложные "
-                                      "срабатывания на кадре, где персонаж со спины."),
-                io.Int.Input("detect_scales", default=3, min=1, max=4,
-                             tooltip="How many detection scales to try (1 = full res only)."),
-                io.Boolean.Input("verbose", default=False, tooltip="Print per-face info."),
-            ],
-            outputs=[
-                io.Image.Output(display_name="image"),
-                io.Int.Output(display_name="faces_found"),
-            ],
-        )
+class FaceRefine:
+    """Refine faces detected on the rendered scene (one sampling pass per face)."""
 
     @classmethod
-    def execute(cls, model, clip, vae, image, prompt, seed, steps, cfg,
-                refine_megapixels, crop_expand, crop_min, feather, min_confidence,
-                detect_scales, verbose=False):
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+                "image": ("IMAGE",),
+                "prompt": ("STRING", {
+                    "multiline": True, "dynamicPrompts": True, "default": (
+                        "Turn this image into a photorealistic photograph of the same person. "
+                        "Keep the same face, the same expression, the same pose and the same "
+                        "camera angle. Make the skin, the hair and the eyes realistic and "
+                        "detailed. Keep the image clean and free of grain, noise or artifacts."),
+                }),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "steps": ("INT", {"default": 4, "min": 1, "max": 100}),
+                "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0, "step": 0.01}),
+                "refine_megapixels": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 8.0, "step": 0.1}),
+                "crop_expand": ("FLOAT", {"default": 3.0, "min": 1.0, "max": 10.0, "step": 0.1}),
+                "crop_min": ("INT", {
+                    "default": 200, "min": 16, "max": 4096,
+                    "tooltip": "Минимальная сторона кропа в пикселях ИСХОДНИКА "
+                               "(масштабируется до сцены по src_width)."}),
+                "src_width": ("INT", {
+                    "default": 0, "min": 0, "max": 16384,
+                    "tooltip": "Ширина исходного кадра (0 = считать кроп по кадру сцены). "
+                               "Нужна, чтобы размер кропа совпал с эталоном."}),
+                "feather": ("INT", {"default": 24, "min": 0, "max": 512}),
+                "min_confidence": ("FLOAT", {
+                    "default": 0.4, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Minimum detector confidence. 0.4 отсекает ложные срабатывания "
+                               "на кадре, где персонаж со спины."}),
+                "detect_scales": ("INT", {"default": 3, "min": 1, "max": 4}),
+            },
+            "optional": {
+                "sampler_name": ("STRING", {"default": "euler"}),
+                "scheduler": ("STRING", {"default": "simple"}),
+                "verbose": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT")
+    RETURN_NAMES = ("image", "faces_found")
+    FUNCTION = "execute"
+    CATEGORY = "image/retouch"
+
+    @classmethod
+    def execute(cls, model, clip, vae, image, prompt, seed, steps, cfg, refine_megapixels,
+                crop_expand, crop_min, src_width, feather, min_confidence, detect_scales,
+                sampler_name="euler", scheduler="simple", verbose=False):
+        try:
+            return cls._run(model, clip, vae, image, prompt, seed, steps, cfg,
+                            refine_megapixels, crop_expand, crop_min, src_width, feather,
+                            min_confidence, detect_scales, sampler_name, scheduler, verbose)
+        except Exception:
+            # Трейсбек пишем в картинку: RunPod не отдаёт текст ошибки ноды.
+            import traceback
+
+            from PIL import Image as _Image
+            from PIL import ImageDraw as _Draw
+
+            tb = traceback.format_exc()
+            print(f"[FaceRefine] ОШИБКА:\n{tb}")
+            img = _Image.new("RGB", (1600, 900), (20, 10, 10))
+            dr = _Draw.Draw(img)
+            for i, line in enumerate(tb.split("\n")[:45]):
+                dr.text((10, 10 + i * 19), line[:200], fill=(255, 120, 120))
+            out = torch.from_numpy(__import__("numpy").asarray(img).astype("float32") / 255.0)
+            return (out.unsqueeze(0), -1)
+
+    @classmethod
+    def _run(cls, model, clip, vae, image, prompt, seed, steps, cfg, refine_megapixels,
+             crop_expand, crop_min, src_width, feather, min_confidence, detect_scales,
+             sampler_name="euler", scheduler="simple", verbose=False):
 
         if image is None or image.shape[0] == 0:
             empty = torch.zeros(1, 8, 8, 3) if image is None else image.clone()
-            return io.NodeOutput(empty, 0)
+            return (empty, 0)
+
+        # Импорты внутри execute: если comfy_extras недоступен, падает только
+        # refine, а не регистрация ноды.
+        import comfy.sample
+        import comfy.utils
+        import node_helpers
+        from comfy_extras.nodes_qwen import TextEncodeQwenImageEditPlus
+        from comfy_extras.nodes_flux import FluxKontextMultiReferenceLatentMethod
 
         scene = image[:1]
         _, h, w, _ = scene.shape
@@ -214,11 +264,12 @@ class FaceRefine(io.ComfyNode):
         if verbose:
             print(f"[FaceRefine] найдено лиц: {len(faces)} (кадр {w}x{h})")
         if not faces:
-            return io.NodeOutput(scene.clone(), 0)
+            return (scene.clone(), 0)
 
         out = scene.clone()
         for i, face in enumerate(faces):
-            crop, left, top, side = _crop_square(scene, face, crop_expand, crop_min)
+            crop, left, top, side = _crop_square(scene, face, crop_expand, crop_min,
+                                                src_width, scene.shape[2])
             if crop.shape[1] < 8 or crop.shape[2] < 8:
                 continue
 
@@ -235,10 +286,12 @@ class FaceRefine(io.ComfyNode):
             # Conditioning ровно как у штатной ноды Qwen: этот кроп как
             # reference-latent + промпт. Штатная нода сама выставляет
             # reference_latents; method (index_timestep_zero) ставим такой же нодой.
+            # ВНИМАНИЕ: штатные execute() возвращают io.NodeOutput, а conditioning -
+            # СПИСОК словарей (io.Conditioning). Нужно разворачивать корректно.
             cond_out = TextEncodeQwenImageEditPlus.execute(clip, prompt, vae, big, None, None)
-            conditioning = cond_out[0] if isinstance(cond_out, (tuple, list)) else cond_out
+            conditioning = _unwrap(cond_out)
             method_out = FluxKontextMultiReferenceLatentMethod.execute(conditioning, "index_timestep_zero")
-            conditioning = method_out[0] if isinstance(method_out, (tuple, list)) else method_out
+            conditioning = _unwrap(method_out)
 
             # Стартовый латент = сам кроп (denoise=1 -> модель рисует заново).
             # vae.encode ждёт BHWC (сам переводит в BCHW внутри).
@@ -247,7 +300,7 @@ class FaceRefine(io.ComfyNode):
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
             noise = comfy.sample.prepare_noise(latent, seed + i)
             samples = comfy.sample.sample(
-                model, noise, steps, cfg, "euler", "simple",
+                model, noise, steps, cfg, sampler_name, scheduler,
                 conditioning, conditioning, latent_image=latent,
                 denoise=1.0, disable_noise=False, seed=seed + i,
                 callback=None, disable_pbar=True,
@@ -266,14 +319,11 @@ class FaceRefine(io.ComfyNode):
                       f"({face['x']:.0f},{face['y']:.0f}) {face['width']:.0f}x{face['height']:.0f} "
                       f"score={face['score']:.2f} -> кроп {side}px")
 
-        return io.NodeOutput(out, len(faces))
+        return (out, len(faces))
 
 
-class FaceRefineExtension(ComfyExtension):
-    @classmethod
-    def get_node_list(cls):
-        return [FaceRefine]
+# --- регистрация -------------------------------------------------------------
+NODE_CLASS_MAPPINGS = {"FaceRefine": FaceRefine}
+NODE_DISPLAY_NAME_MAPPINGS = {"FaceRefine": "Face Refine (Qwen)"}
 
-
-async def comfy_entrypoint():
-    return FaceRefineExtension()
+# Старый стиль: нода попадает в NODE_CLASS_MAPPINGS, ComfyUI сам её подхватит.
