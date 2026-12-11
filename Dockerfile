@@ -20,10 +20,13 @@ RUN rm -rf "/comfyui/custom_nodes/${GG_NAME}" && \
 # Модели лежат на network volume, воркер монтирует его в /runpod-volume.
 # Базовый образ уже кладёт сюда свой extra_model_paths.yaml - расширяем его
 # (добавляем diffusion_models/text_encoders для GGUF-лоадеров city96).
+# + custom_nodes: чтобы наши ноды можно было обновлять на томе без пересборки образа.
+# + detection: YuNet-детектор лиц для ноды FaceRefine.
 RUN mkdir -p /runpod-volume/models/unet /runpod-volume/models/clip /runpod-volume/models/vae \
              /runpod-volume/models/loras /runpod-volume/models/controlnet \
-             /runpod-volume/models/checkpoints /runpod-volume/models/clip_vision && \
-    printf "runpod:\n\
+             /runpod-volume/models/checkpoints /runpod-volume/models/clip_vision \
+             /runpod-volume/models/detection /runpod-volume/custom_nodes \
+    && printf "runpod:\n\
   base_path: /runpod-volume/\n\
   diffusion_models: models/unet/\n\
   unet: models/unet/\n\
@@ -36,4 +39,6 @@ RUN mkdir -p /runpod-volume/models/unet /runpod-volume/models/clip /runpod-volum
   controlnet: models/controlnet/\n\
   embeddings: models/embeddings/\n\
   upscale_models: models/upscale_models/\n\
-  configs: models/configs/\n" > /comfyui/extra_model_paths.yaml
+  configs: models/configs/\n\
+  detection: models/detection/\n\
+  custom_nodes: custom_nodes/\n" > /comfyui/extra_model_paths.yaml
