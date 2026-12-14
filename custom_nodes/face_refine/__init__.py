@@ -87,24 +87,89 @@ def _detect_faces(image, min_confidence, scales):
                 continue
             if _is_duplicate(box, found):
                 continue
-            found.append(box)
+            # Лендмарки YuNet: 5 точек - правый глаз, левый глаз, нос,
+            # правый и левый уголки рта. Нужны для проверки "лицо ли это".
+            landmarks = [(float(f[4 + 2 * i]) / scale, float(f[5 + 2 * i]) / scale)
+                         for i in range(5)]
+            found.append(box + (landmarks,))
 
     # Крупные ложные срабатывания (полосы света, мебель) отсекаем по размеру:
     # лицо персонажа - это доли процента кадра.
     out = []
-    for x, y, fw, fh, score in found:
+    for x, y, fw, fh, score, landmarks in found:
         if fw < 0.004 * w or fh < 0.004 * h:
             continue
         if fw > 0.20 * w or fh > 0.35 * h:
             continue
-        out.append({"x": x, "y": y, "width": fw, "height": fh, "score": score})
-    return out
+        out.append({"x": x, "y": y, "width": fw, "height": fh, "score": score,
+                    "landmarks": landmarks})
+
+    # Ложные срабатывания на голой коже (колено, плечо, живот): YuNet видит
+    # в складках кожи "лицо" с score ~0.5, и Qwen потом рисует лицо прямо
+    # на колене. Отсекаем по признаку "настоящего" лица: глаза темнее
+    # окружающей кожи. У настоящего лица отношение ~0.45-0.70, у ложного
+    # на коже ~0.85-1.1.
+    result = []
+    for face in out:
+        if not _looks_like_face(arr, face):
+            continue
+        result.append(face)
+    return result
+
+
+def _looks_like_face(arr, face):
+    """Есть ли в bbox'е тёмные точки глаз.
+
+    Считаем среднюю яркость в точках глаз (лендмарки YuNet) и делим на
+    медиану кожи лица. У живого лица глаза и брови темнее кожи -> отношение
+    заметно меньше 1. У ложного срабатывания на коже точки глаз попадают на
+    ровную кожу -> отношение около 1.
+    """
+    try:
+        import cv2
+
+        h, w = arr.shape[:2]
+        fw, fh = int(face["width"]), int(face["height"])
+        landmarks = face.get("landmarks")
+        if not landmarks or fw < 8 or fh < 8:
+            return True  # слишком мелкое - по глазам не судим
+
+        gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        x, y = int(face["x"]), int(face["y"])
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(w, x + fw), min(h, y + fh)
+        region = gray[y0:y1, x0:x1]
+        if region.size == 0:
+            return True
+        skin = float(np.median(region))
+        if skin <= 1.0:
+            return True
+
+        # Точки глаз: первые две лендмарки - правый и левый глаз.
+        r = max(1, int(fw * 0.09))
+        vals = []
+        for ex, ey in landmarks[:2]:
+            ix, iy = int(ex), int(ey)
+            patch = gray[max(0, iy - r):iy + r, max(0, ix - r):ix + r]
+            if patch.size == 0:
+                return True
+            vals.append(float(patch.mean()))
+        eyes = sum(vals) / len(vals)
+
+        # Глаза должны быть темнее кожи заметно.
+        return eyes < skin * 0.80
+    except Exception:
+        return True
+
+
+
 
 
 def _is_duplicate(box, found):
     """Тот же кадр, разные масштабы - оставляем лучший score."""
     bx, by, bw, bh = box[:4]
-    for ox, oy, ow, oh, _s in found:
+    for other in found:
+        ox, oy, ow, oh = other[:4]
         ix = max(0.0, min(bx + bw, ox + ow) - max(bx, ox))
         iy = max(0.0, min(by + bh, oy + oh) - max(by, oy))
         inter = ix * iy
