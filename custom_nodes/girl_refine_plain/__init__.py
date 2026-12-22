@@ -1206,11 +1206,6 @@ STANDING = (
 #
 # В 3D руки уже подняты (позы с рукой вверх) - иначе Qwen сначала стянет
 # руки на пояс, а жест пририсует куда-то в сторону.
-# Жесты из манифеста. ВКЛЮЧАТЬ ТОЛЬКО если 3D-движок реально ставит такой жест
-# в позе - иначе Qwen дорисует лишнюю кисть (bar_close: v_sign у девушки, у
-# которой в 3D руки разведены).
-USE_GESTURES = False
-
 GESTURES = {
     "v_sign": " She holds one hand up beside her face with two fingers raised "
               "in a V sign.",
@@ -1263,22 +1258,41 @@ def _is_back_view(girl):
     return False
 
 
-def girl_prompt(girl, base):
-    """Промпт для конкретной девушки: базовый + "работа с залом" + жест.
+# ЧТО ДЕЛАЕТ ДЕВУШКА СЕЙЧАС - из манифеста ("anim"). Идёт, стоит или танцует:
+# это тоже уходит в refine-промпт, чтобы Qwen не придумывал позу.
+ACTIVITY = {
+    "idle": " She is standing still.",
+    "walk": " She is walking.",
+    "dance": " She is dancing.",
+}
 
-    ЖЕСТЫ ВЫКЛЮЧЕНЫ (USE_GESTURES = False): фраза жеста ("She holds one hand up
-    beside her face...") дорисовывает кисть, которой в 3D-кадре нет - у девушки
-    в bar_close в 3D руки разведены, а жест v_sign добавлял третью руку у лица.
-    Позу задаёт 3D-движок, Qwen не должен её придумывать.
+
+# ЧТО ДЕЛАЕТ ДЕВУШКА СЕЙЧАС - из манифеста ("anim"). Идёт, стоит или танцует:
+# это тоже уходит в refine-промпт, чтобы Qwen не придумывал позу.
+ACTIVITY = {
+    "idle": " She is standing still.",
+    "walk": " She is walking.",
+    "dance": " She is dancing.",
+}
+
+
+def girl_prompt(girl, base):
+    """Промпт для конкретной девушки: базовый + "работа с залом" + занятие + жест.
+
+    ЖЕСТ - только для стоящей девушки (anim == "idle"): жест это движение
+    стоящей фигуры. У танцующей (съёмка 21 кадра) жеста в 3D-кадре нет, и фраза
+    жеста дорисовывала кисть, которой в кадре нет (третья рука в bar_close).
+    В живой съёмке (кнопка в игре) девушка стоит в IDLE и жест ей задан.
     """
+    activity = ACTIVITY.get(str(girl.get("anim", "")), "")
     if not girl.get("facing_camera"):
         if _is_back_view(girl):
-            return base.replace("the same face, ", "") + BACK_VIEW + STANDING
+            return base.replace("the same face, ", "") + BACK_VIEW + STANDING + activity
         # Флаг может быть неверным (старый манифест) - не утверждаем ракурс.
-        return base.replace("the same face, ", "") + SAME_VIEW + STANDING
-    out = base + ENGAGE + STANDING
+        return base.replace("the same face, ", "") + SAME_VIEW + STANDING + activity
+    out = base + ENGAGE + STANDING + activity
     gesture = girl.get("gesture", "")
-    if USE_GESTURES and gesture in GESTURES:
+    if gesture in GESTURES and str(girl.get("anim", "")) == "idle":
         out += GESTURES[gesture]
     return out
 
