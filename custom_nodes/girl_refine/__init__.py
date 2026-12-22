@@ -201,6 +201,44 @@ def _feather_mask(w, h, feather, device, dtype):
     return m
 
 
+def _unload_text_encoders():
+    """Выгрузить из VRAM только текстовый энкодер.
+
+    Генератор (QwenImage, 16 ГБ) и VAE не трогаем: освобождаем ~5.8 ГБ,
+    чтобы генератор сел в VRAM целиком и не таскал блоки между GPU и RAM
+    на каждом шаге сэмплирования (это и есть тормоза).
+
+    После model_unload() модель обязана уйти из current_loaded_models,
+    иначе позже is_dead() упадёт на None.real_model().
+    """
+    try:
+        import comfy.model_management as mm
+    except Exception:
+        return
+    freed = []
+    for lm in list(mm.current_loaded_models):
+        try:
+            cls = type(lm.model.model).__name__
+        except Exception:
+            continue
+        if "TE" in cls or "CLIP" in cls:
+            try:
+                lm.model_unload()
+            except Exception:
+                continue
+            try:
+                mm.current_loaded_models.remove(lm)
+            except ValueError:
+                pass
+            freed.append(cls)
+    if freed:
+        try:
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+        print(f"[GirlRefine] выгружены текстовые энкодеры: {freed}", flush=True)
+
+
 class GirlRefine:
     """Дорабатывает фигуры девушек: кроп целиком -> Qwen -> вклейка."""
 
@@ -344,6 +382,7 @@ class GirlRefine:
 
         out = scene.clone()
         refined = 0
+        prepared = []
         for gi, girl in enumerate(girls):
             anchor_src = girl.get("anchor", None)
             if not anchor_src:
@@ -411,7 +450,9 @@ class GirlRefine:
             if cw < 16 or ch < 16:
                 continue
 
-            # Кроп -> апскейл -> VAE -> Qwen -> вклейка
+            # Кроп -> апскейл -> VAE -> кодирование.
+            # ФАЗА 1: кодируем ВСЕХ девушек, чтобы текстовый энкодер
+            # загрузился в VRAM один раз, а не по разу на девушку.
             crop = scene[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
             total = int(refine_megapixels * 1024 * 1024)
             f = math.sqrt(total / float(cw * ch))
@@ -431,6 +472,23 @@ class GirlRefine:
             latent = vae.encode(big[:, :, :, :3])
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
             noise = comfy.sample.prepare_noise(latent, seed + gi)
+            prepared.append({
+                "gi": gi, "source": source, "cond": conditioning,
+                "latent": latent, "noise": noise, "box": (x1, y1, cw, ch),
+            })
+
+        # ФАЗА 2: текстовый энкодер больше не нужен - выгружаем его, чтобы
+        # генератор (16 ГБ) сел в VRAM целиком и шёл без перекачки блоков.
+        if prepared:
+            _unload_text_encoders()
+
+        for task in prepared:
+            gi = task["gi"]
+            conditioning = task["cond"]
+            latent = task["latent"]
+            noise = task["noise"]
+            x1, y1, cw, ch = task["box"]
+            source = task["source"]
             samples = comfy.sample.sample(
                 model, noise, steps, cfg, sampler_name, scheduler,
                 conditioning, conditioning, latent_image=latent,

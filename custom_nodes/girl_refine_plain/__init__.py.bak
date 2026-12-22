@@ -1,0 +1,916 @@
+"""GirlRefine: кастомная нода ComfyUI для Qwen-Image-Edit-2511.
+
+Находит в готовом кадре ФИГУРЫ девушек (YOLO11 через ONNX + cv2.dnn),
+сопоставляет их с 3D-координатами из Godot (манифест съёмки), кропит каждую
+девушку целиком, прогоняет кроп через Qwen (тот же UNet/CLIP/VAE) и вклеивает
+результат обратно.
+
+Почему фигуры, а не лица:
+  * детектор лиц (YuNet) цеплялся за голую кожу - на колене он давал score 0.53
+    (порог был 0.4), и Qwen рисовал лицо на колене; и за лица на постерах (0.61);
+  * кроп вокруг лица обрезал руки и ноги, из-за чего "пальцы" не детализировались.
+
+Как это работает:
+  1. YOLO11 (ONNX, class 0 = person) находит всех людей в кадре.
+  2. Каждой девушке из манифеста (3D-точка груди + bbox фигуры в пикселях
+     исходника) сопоставляется её bbox: детекция, в которую попала 3D-точка.
+  3. Кроп фигуры целиком (с запасом) апскейлится и сэмплируется Qwen.
+  4. Результат вклеивается обратно с растушёвкой.
+
+Модель детектора: models/ultralytics/detect/yolo11s_640.onnx (на томе).
+cv2 уже есть в образе (тянется comfyui_controlnet_aux), ничего ставить не надо.
+"""
+
+import json
+import math
+import os
+
+import numpy as np
+import torch
+
+# --- детектор фигур ----------------------------------------------------------
+
+_DETECTORS = {}
+
+# Боксы YOLO в координатах картинки: (x1, y1, x2, y2).
+_Box = tuple
+
+
+def _get_detector(model_path):
+    """Кэширует сеть по пути (чтение .onnx - ~0.3 c)."""
+    global _DETECTORS
+    key = os.path.abspath(model_path)
+    if key in _DETECTORS:
+        return _DETECTORS[key]
+    import cv2
+
+    if not os.path.isfile(key):
+        raise FileNotFoundError(
+            "GirlRefine: не найден детектор: %s" % model_path)
+    net = cv2.dnn.readNetFromONNX(key)
+    _DETECTORS[key] = (cv2, net)
+    return _DETECTORS[key]
+
+
+def _letterbox(img, size=640, color=(114, 114, 114)):
+    """Вписывает картинку в квадрат size, сохраняя пропорции.
+
+    Растяжка (w,h) -> (640,640) ломает пропорции человека, и YOLO перестаёт
+    его узнавать. С серыми полями - работает.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = img.shape[:2]
+    r = min(size / float(w), size / float(h))
+    nw = max(1, int(round(w * r)))
+    nh = max(1, int(round(h * r)))
+    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top = (size - nh) // 2
+    left = (size - nw) // 2
+    canvas = np.full((size, size, 3), color, dtype=np.uint8)
+    canvas[top:top + nh, left:left + nw] = resized
+    return canvas, r, left, top
+
+
+def _detect_people(bgr, model_path, conf=0.15, imgsz=640):
+    """Фигуры людей на кадре.
+
+    bgr: (H, W, 3) uint8 BGR -> список (x1, y1, x2, y2, score) в пикселях bgr.
+    Модель отдаёт (1, 84, N): 4 координаты бокса + 80 классов COCO.
+    class 0 = person.
+    """
+    cv2, net = _get_detector(model_path)
+    h, w = bgr.shape[:2]
+    canvas, r, left, top = _letterbox(bgr, imgsz)
+    blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, (imgsz, imgsz),
+                                 swapRB=True, crop=False)
+    net.setInput(blob)
+    out = net.forward()
+    if out.ndim == 3:
+        out = out[0]
+    preds = out.T if out.shape[0] == 84 else out
+    if preds.shape[1] != 84:
+        return []
+    boxes = preds[:, :4]
+    scores = preds[:, 4:84]
+    cls = scores.argmax(axis=1)
+    sc = scores.max(axis=1)
+    keep = (sc > conf) & (cls == 0)
+    if not keep.any():
+        return []
+    boxes = boxes[keep]
+    sc = sc[keep]
+    # координаты - в пикселях канвы 640x640; переводим обратно в bgr
+    rects = []
+    for x, y, bw, bh in zip(boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]):
+        ax = (x - bw / 2 - left) / r
+        ay = (y - bh / 2 - top) / r
+        rects.append([float(ax), float(ay), float(bw / r), float(bh / r)])
+    keep_idx = cv2.dnn.NMSBoxes(rects, [float(s) for s in sc], conf, 0.5)
+    out_boxes = []
+    for i in keep_idx:
+        x, y, bw, bh = rects[i]
+        out_boxes.append((x, y, x + bw, y + bh, float(sc[i])))
+    return out_boxes
+
+
+def _crop_around(box, w, h, factor=2.2):
+    """Квадратный кроп вокруг бокса (для отдельной детекции девушки).
+
+    Полнокадровая детекция ненадёжна: фигуры в кадре мелкие (высота 200-500 px
+    при кадре 1050 px), после вписывания в 640x640 человек выходит ~150 px, и
+    YOLO часто его не узнаёт. Кроп вокруг 3D-бокса даёт крупную фигуру -
+    уверенность детекции растёт с 0.01 до 0.85-0.95.
+    """
+    x1, y1, x2, y2 = box
+    bw = x2 - x1
+    bh = y2 - y1
+    side = int(max(bw, bh) * factor)
+    side = max(side, 64)
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    cx1 = int(max(0, round(cx - side * 0.5)))
+    cy1 = int(max(0, round(cy - side * 0.5)))
+    cx2 = int(min(w, round(cx + side * 0.5)))
+    cy2 = int(min(h, round(cy + side * 0.5)))
+    if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+        return None
+    return (cx1, cy1, cx2, cy2)
+
+
+def _detect_person(bgr, box3d, anchor, w, h, model_path, conf=0.15, verbose=False):
+    """Детекция фигуры девушки -> (бокс, score) в координатах кадра.
+
+    Окно детекции - вокруг 3D-бокса из манифеста (как в рабочей версии).
+    Окно НЕ расширяется: расширение тянуло в кроп лишний фон, а сдвиг
+    фона внутри кропа мы теперь компенсируем отдельно.
+    """
+    crop_rect = _crop_around(box3d, w, h)
+    if crop_rect is None:
+        return None, 0.0
+    cx1, cy1, cx2, cy2 = crop_rect
+    crop_img = bgr[cy1:cy2, cx1:cx2]
+    try:
+        dets = _detect_people(crop_img, model_path, conf=conf)
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print("[GirlRefine] детекция не удалась:", exc)
+        dets = []
+    best = None
+    best_score = 0.0
+    for d in dets:
+        # координаты кропа -> координаты кадра
+        db = (d[0] + cx1, d[1] + cy1, d[2] + cx1, d[3] + cy1, d[4])
+        if _box_contains(db, anchor, pad=0.15) and db[4] > best_score:
+            best, best_score = db, db[4]
+    return best, best_score
+
+
+# --- геометрия кадра ----------------------------------------------------------
+
+
+def _clip_box(box, w, h, margin=0.0):
+    """Обрезает бокс по кадру, опционально расширяя на долю от размера."""
+    x1, y1, x2, y2 = box[:4]
+    dx = (x2 - x1) * margin
+    dy = (y2 - y1) * margin
+    x1 = max(0.0, x1 - dx)
+    y1 = max(0.0, y1 - dy)
+    x2 = min(float(w), x2 + dx)
+    y2 = min(float(h), y2 + dy)
+    return x1, y1, x2, y2
+
+
+def _box_center(box):
+    x1, y1, x2, y2 = box[:4]
+    return (x1 + x2) * 0.5, (y1 + y2) * 0.5
+
+
+def _box_contains(box, point, pad=0.0):
+    x1, y1, x2, y2 = box[:4]
+    dx = (x2 - x1) * pad
+    dy = (y2 - y1) * pad
+    return (x1 - dx) <= point[0] <= (x2 + dx) and (y1 - dy) <= point[1] <= (y2 + dy)
+
+
+def _pick_box(anchor, boxes, radius_scale=1.5):
+    """Какой bbox детекции соответствует 3D-точке девушки.
+
+    Сначала - детекция, внутрь которой точка попала (с запасом). Если такой нет -
+    ближайшая по центру, если она не дальше radius_scale от полуразмера фигуры.
+    """
+    if not boxes:
+        return None
+    for b in boxes:
+        if _box_contains(b, anchor, pad=0.25):
+            return b
+    best = None
+    best_d = 1e9
+    for b in boxes:
+        cx, cy = _box_center(b)
+        d = math.hypot(cx - anchor[0], cy - anchor[1])
+        limit = radius_scale * max(b[2] - b[0], b[3] - b[1]) * 0.5
+        if d < best_d and d <= limit:
+            best = b
+            best_d = d
+    return best
+
+
+DBG_DIR = "/runpod-volume/cropsqmask"
+
+
+def _save_debug(name, tensor, tag):
+    """Сохранить отладочный кадр на том (в подпапку по тегу).
+
+    Без тега все кадры пишутся в один файл и перетирают друг друга.
+    """
+    try:
+        from PIL import Image
+
+        arr = tensor[0].detach().cpu().numpy()
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.shape[-1] == 3:
+            arr = (arr * 255).clip(0, 255).astype("uint8")
+        else:
+            arr = arr.astype("uint8")
+        d = os.path.join(DBG_DIR, tag) if tag else DBG_DIR
+        os.makedirs(d, exist_ok=True)
+        Image.fromarray(arr).save(os.path.join(d, "%s.png" % name))
+    except Exception as exc:  # noqa: BLE001
+        print("[GirlRefinePlain] save %s failed: %s" % (name, exc))
+
+
+def _feather_mask(w, h, feather, device, dtype, touch=None):
+    """Растушёвка вклейки - по тем граням кропа, что НЕ примыкают к краю кадра.
+
+    touch = (top, right, bottom, left) - грань кропа лежит на границе кадра.
+    Там шва нет (за кадром ничего нет), растушёвка только размазала бы край
+    кадра полосой недодетализированной сцены -> там патч до самого края (m=1).
+
+    На внутреннем срезе шов есть -> переход за feather пикселей: на линии среза
+    пиксели СЦЕНЫ (m=0), внутри патч (m=1).
+
+    m: 1 = брать патч, 0 = оставить сцену. Форма (h, w).
+    """
+    t = max(1, min(int(feather), min(w, h) // 2))
+    if touch is None:
+        touch = (False, False, False, False)
+    ot, orr, ob, ol = touch
+    ramp = torch.linspace(0, 1, t, device=device, dtype=dtype)
+    m = torch.ones((h, w), device=device, dtype=dtype)
+    if not ot:
+        # верх: 0 на верхней границе кропа -> 1 на расстоянии t
+        m[:t, :] = ramp[:, None]
+    if not ob:
+        # низ: 1 на расстоянии t от нижней границы -> 0 на самой границе
+        m[h - t:, :] = ramp.flip(0)[:, None]
+    if not ol:
+        # лево: 0 на левой границе кропа -> 1 на расстоянии t
+        m[:, :t] = ramp[None, :]
+    if not orr:
+        # право: 1 на расстоянии t от правой границы -> 0 на самой границе
+        m[:, w - t:] = ramp.flip(0)[None, :]
+    return m
+
+
+# --- компенсация сдвига фона --------------------------------------------------
+#
+# Qwen перерисовывает фон внутри кропа и при этом слегка "уводит" его: в
+# `input_old` полка в патче на 3 px выше, чем в сцене (замерено по кромке).
+# На границе кропа получается ступенька - "фон едет".
+#
+# Лечится так: патроллим фон патча по сцене, сдвигаем патч на найденное
+# смещение, а освободившуюся полосу заливаем пикселями ОРИГИНАЛА (это сцена,
+# стыка не видно).
+#
+# ГДЕ ИМЕЕТ СМЫСЛ ИСКАТЬ: только по КРАЯМ кропа - там патч встречается со
+# сценой, и именно там виден шов. Середина кропа (где фигура) не используется.
+
+SHIFT_RADIUS = 8          # +- сколько px ищем
+SHIFT_BAND = 0.25        # ширина краевой полосы (доля от размера кропа)
+SHIFT_MIN_CORR = 0.6     # минимальная корреляция профиля
+SHIFT_MIN_MARGIN = 0.05  # минимальный выигрыш относительно нулевого сдвига
+SHIFT_MIN_MATCHES = 5    # минимум угловых матчей
+
+
+def _np_bgr(t):
+    """Тензор ComfyUI (1,H,W,C) -> numpy BGR uint8 (H,W,3).
+
+    VAE-декод может вернуть 1 или 4 канала, а кадр после ресайза - разной
+    ширины; cv2 такое не ест. Приводим к (H,W,3) явно.
+    """
+    import numpy as np
+    arr = t[0].detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
+    if arr.ndim == 2:
+        arr = arr[:, :, None]
+    if arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    arr = np.ascontiguousarray(arr[:, :, :3].astype(np.float32))
+    return (arr * 255.0).clip(0, 255).astype(np.uint8)[:, :, ::-1].copy()
+
+
+def _scharr_mag(img_bgr):
+    """Модуль градиента Шарра - карта рёбер (структура, а не текстура)."""
+    import cv2
+    import numpy as np
+    if img_bgr.ndim != 3 or img_bgr.shape[2] not in (3, 4):
+        raise ValueError("Scharr: ожидался HxWx3, получено %s dtype=%s"
+                         % (img_bgr.shape, img_bgr.dtype))
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Scharr(g, cv2.CV_32F, 1, 0)
+    gy = cv2.Scharr(g, cv2.CV_32F, 0, 1)
+    return cv2.magnitude(gx, gy)
+
+
+def _profile_shift(c, p, radius=SHIFT_RADIUS):
+    """Пик корреляции 1D-профилей -> сдвиг s (patch(y+s) == crop(y))."""
+    import numpy as np
+    n = len(c)
+    best = (0.0, 0)
+    zero = 0.0
+    for d in range(-radius, radius + 1):
+        if d >= 0:
+            if n - d < 8:
+                continue
+            v = float(np.corrcoef(c[d:], p[:n - d])[0, 1])
+        else:
+            if n + d < 8:
+                continue
+            v = float(np.corrcoef(c[:n + d], p[-d:])[0, 1])
+        if d == 0:
+            zero = v
+        elif v > best[0]:
+            best = (v, d)
+    corr, s = best
+    if corr < SHIFT_MIN_CORR or (corr - zero) < SHIFT_MIN_MARGIN:
+        return 0, corr, zero
+    return s, corr, zero
+
+
+def _corner_shift(crop_bgr, patch_bgr, mask, frac=0.30, radius=10):
+    """Перекрёстная проверка: точки Ши-Томаси в КРАЕВЫХ зонах кропа.
+
+    Возвращает сдвиг патча относительно сцены (dy, dx) или None.
+    """
+    import cv2
+    import numpy as np
+    g1 = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    g2 = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
+    mag = _scharr_mag(crop_bgr)
+    thr = float(np.percentile(mag, 88))
+    em = ((mag > thr).astype(np.uint8)) * 255
+    em[~mask] = 0
+    h, w = g1.shape
+    bw, bh = int(w * frac), int(h * frac)
+    zones = [(0, 0, bw, bh), (w - bw, 0, w, bh),
+             (0, h - bh, bw, h), (w - bw, h - bh, w, h),
+             (0, int(h * 0.35), bw, int(h * 0.65)),
+             (w - bw, int(h * 0.35), w, int(h * 0.65)),
+             (int(w * 0.35), 0, int(w * 0.65), bh),
+             (int(w * 0.35), h - bh, int(w * 0.65), h)]
+    pts = []
+    for (x0, y0, x1, y1) in zones:
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        p = cv2.goodFeaturesToTrack(em[y0:y1, x0:x1], maxCorners=20,
+                                    qualityLevel=0.01, minDistance=6)
+        if p is None:
+            continue
+        for q in p.reshape(-1, 2).astype(int):
+            pts.append((int(q[0]) + x0, int(q[1]) + y0))
+    wins = []
+    for (px, py) in pts:
+        if px < 6 or py < 6 or px > w - 7 or py > h - 7:
+            continue
+        tpl = g1[py - 5:py + 6, px - 5:px + 6].astype(np.float32)
+        x0 = max(0, px - 5 - radius)
+        y0 = max(0, py - 5 - radius)
+        x1 = min(w, px + 6 + radius)
+        y1 = min(h, py + 6 + radius)
+        reg = g2[y0:y1, x0:x1].astype(np.float32)
+        if reg.shape[0] < 11 or reg.shape[1] < 11:
+            continue
+        r = cv2.matchTemplate(reg, tpl, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        wins.append((loc[0] + x0 + 5 - px, loc[1] + y0 + 5 - py, mx))
+    if len(wins) < SHIFT_MIN_MATCHES:
+        return None
+    good = [t for t in wins if t[2] > 0.45]
+    if len(good) < SHIFT_MIN_MATCHES:
+        return None
+    dys = np.array([t[1] for t in good], dtype=np.float64)
+    dxs = np.array([t[0] for t in good], dtype=np.float64)
+    md = np.median(dys)
+    keep = np.abs(dys - md) <= 2
+    if int(keep.sum()) < SHIFT_MIN_MATCHES:
+        return None
+    # смещение фичи в патче = -сдвигу патча относительно сцены
+    return (int(round(-np.median(dys[keep]))), int(round(-np.median(dxs[keep]))))
+
+
+def _estimate_shift(crop_bgr, patch_bgr, fig_box, verbose=False):
+    """Оценить сдвиг патча относительно сцены -> (dy, dx) к применению.
+
+    fig_box - бокс фигуры в координатах кропа (x1, y1, x2, y2) или None.
+    """
+    import numpy as np
+    h, w = crop_bgr.shape[:2]
+    mask = np.ones((h, w), dtype=bool)
+    if fig_box is not None:
+        x1, y1, x2, y2 = [int(round(v)) for v in fig_box]
+        mask[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = False
+        try:
+            import cv2
+            mask = cv2.erode(mask.astype(np.uint8),
+                             np.ones((9, 9), np.uint8)).astype(bool)
+        except Exception:
+            pass
+    bw = max(1, int(w * SHIFT_BAND))
+    bh = max(1, int(h * SHIFT_BAND))
+    lf = np.zeros_like(mask)
+    lf[:, :bw] = True
+    rf = np.zeros_like(mask)
+    rf[:, w - bw:] = True
+    tf = np.zeros_like(mask)
+    tf[:bh, :] = True
+    bf = np.zeros_like(mask)
+    bf[h - bh:, :] = True
+    left = mask & lf
+    right = mask & rf
+    top = mask & tf
+    bottom = mask & bf
+    mc = _scharr_mag(crop_bgr)
+    mp = _scharr_mag(patch_bgr)
+    # вертикаль: рёбра в левой и правой краевых полосах
+    cv_ = (mc * left).sum(axis=1) + (mc * right).sum(axis=1)
+    pv = (mp * left).sum(axis=1) + (mp * right).sum(axis=1)
+    # горизонталь: рёбра в верхней и нижней полосах
+    ch_ = (mc * top).sum(axis=0) + (mc * bottom).sum(axis=0)
+    ph = (mp * top).sum(axis=0) + (mp * bottom).sum(axis=0)
+    s_v, corr_v, zero_v = _profile_shift(cv_, pv)
+    s_h, corr_h, zero_h = _profile_shift(ch_, ph)
+    cs = _corner_shift(crop_bgr, patch_bgr, mask)
+
+    def _agree(s, c, corr, zero):
+        """Сдвиг применяем, только если оба метода сошлись."""
+        if not s:
+            return 0
+        if c is None:
+            # углов не нашли - принимаем профиль только при очень уверенном пике
+            return s if (corr - zero) >= 0.2 else 0
+        return s if abs(s - c) <= 1 else 0
+
+    dv = _agree(s_v, cs[0] if cs else None, corr_v, zero_v)
+    dh = _agree(s_h, cs[1] if cs else None, corr_h, zero_h)
+    if verbose:
+        print("[GirlRefine] сдвиг: профиль v=%+d (corr %.3f против %.3f) "
+              "h=%+d (corr %.3f против %.3f), углы v=%s h=%s -> применяем v=%+d h=%+d"
+              % (s_v, corr_v, zero_v, s_h, corr_h, zero_h,
+                 cs[0] if cs else None, cs[1] if cs else None, dv, dh),
+              flush=True)
+    return dv, dh
+
+
+def _shift_and_fill(patch_bgr, crop_bgr, dy, dx):
+    """Сдвинуть патч по сцене; освободившуюся полосу залить оригиналом."""
+    import numpy as np
+    if not dy and not dx:
+        return patch_bgr
+    h, w = patch_bgr.shape[:2]
+    ys = np.clip(np.arange(h) + dy, 0, h - 1)
+    xs = np.clip(np.arange(w) + dx, 0, w - 1)
+    out = patch_bgr[ys][:, xs]
+    out = np.ascontiguousarray(out)
+    if dy > 0:
+        out[h - dy:, :] = crop_bgr[h - dy:, :]
+    elif dy < 0:
+        out[: -dy, :] = crop_bgr[: -dy, :]
+    if dx > 0:
+        out[:, w - dx:] = crop_bgr[:, w - dx:]
+    elif dx < 0:
+        out[:, : -dx] = crop_bgr[:, : -dx]
+    return out
+
+
+def _unload_text_encoders():
+    """Выгрузить из VRAM только текстовый энкодер.
+
+    Генератор (QwenImage, 16 ГБ) и VAE не трогаем: освобождаем ~5.8 ГБ,
+    чтобы генератор сел в VRAM целиком и не таскал блоки между GPU и RAM
+    на каждом шаге сэмплирования (это и есть тормоза).
+
+    После model_unload() модель обязана уйти из current_loaded_models,
+    иначе позже is_dead() упадёт на None.real_model().
+    """
+    try:
+        import comfy.model_management as mm
+    except Exception:
+        return
+    freed = []
+    for lm in list(mm.current_loaded_models):
+        try:
+            cls = type(lm.model.model).__name__
+        except Exception:
+            continue
+        if "TE" in cls or "CLIP" in cls:
+            try:
+                lm.model_unload()
+            except Exception:
+                continue
+            try:
+                mm.current_loaded_models.remove(lm)
+            except ValueError:
+                pass
+            freed.append(cls)
+    if freed:
+        try:
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+        print(f"[GirlRefine] выгружены текстовые энкодеры: {freed}", flush=True)
+
+
+class GirlRefinePlain:
+    """Дорабатывает фигуры девушек: кроп целиком -> Qwen -> вклейка."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+                "image": ("IMAGE",),
+                "prompt": ("STRING", {
+                    "multiline": True, "dynamicPrompts": True, "default": (
+                        "Turn this image into a photorealistic photograph of the same "
+                        "person. Keep the same body, the same pose and the same "
+                        "position in the frame. Preserve the surrounding environment "
+                        "exactly as in the input image, including all visible "
+                        "background lines and edges. The edited image must align "
+                        "precisely with the original for seamless compositing. Make "
+                        "the skin, the hair and the eyes realistic and detailed. Keep "
+                        "the image clean and free of grain or artifacts."),
+                }),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "steps": ("INT", {"default": 4, "min": 1, "max": 100}),
+                "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0,
+                                   "step": 0.01}),
+                "refine_megapixels": ("FLOAT", {"default": 1.0, "min": 0.1,
+                                                "max": 8.0, "step": 0.1}),
+                "crop_margin": ("FLOAT", {
+                    "default": 0.08, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Запас вокруг фигуры (доля от её размера) - чтобы "
+                               "не обрезать руки и ноги."}),
+                "feather": ("INT", {"default": 24, "min": 0, "max": 512}),
+                "detector_path": ("STRING", {
+                    "default": "/runpod-volume/models/ultralytics/detect/yolo11s_640.onnx",
+                    "multiline": False}),
+                "girls_json": ("STRING", {
+                    "default": "",
+                    "multiline": True,
+                    "tooltip": "Манифест съёмки из Godot: список девушек с "
+                               "3D-точкой и bbox в пикселях ИСХОДНИКА."}),
+                "detector_conf": ("FLOAT", {"default": 0.15, "min": 0.01,
+                                             "max": 0.9, "step": 0.01}),
+                "expand_x": ("FLOAT", {
+                    "default": 0.20, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Расширение bbox фигуры по бокам (доля от "
+                               "ширины). YOLO обрезает прижатые к телу "
+                               "конечности - без запаса кисти остаются за "
+                               "кропом и не дорисовываются."}),
+                "expand_y_bottom": ("FLOAT", {
+                    "default": 0.06, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Расширение bbox снизу (ступни, стопы)."}),
+                "expand_y_top": ("FLOAT", {
+                    "default": 0.02, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Расширение bbox сверху (волосы)."}),
+                "align_shift": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Искать сдвиг фона внутри кропа (по краям кропа) "
+                               "и сдвигать патч по сцене, заливая освободившуюся "
+                               "полосу оригиналом. Убирает ступеньку на границе "
+                               "кропа, когда Qwen уводит фон."}),
+            },
+            "optional": {
+                "sampler_name": ("STRING", {"default": "euler"}),
+                "scheduler": ("STRING", {"default": "simple"}),
+                "tag": ("STRING", {"default": "", "multiline": False,
+                                   "tooltip": "Подпапка для отладочных кадров - иначе "
+                                              "все кадры пишут в один файл."}),
+                "verbose": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT", "INT")
+    RETURN_NAMES = ("image", "girls_refined", "girls_found")
+    FUNCTION = "execute"
+    CATEGORY = "image/retouch"
+
+    @classmethod
+    def execute(cls, model, clip, vae, image, prompt, seed, steps, cfg,
+                refine_megapixels, crop_margin, feather, detector_path, girls_json,
+                detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
+                align_shift=True, sampler_name="euler", scheduler="simple",
+                verbose=False, tag=""):
+        try:
+            return cls._run(model, clip, vae, image, prompt, seed, steps, cfg,
+                            refine_megapixels, crop_margin, feather, detector_path,
+                            girls_json, detector_conf, expand_x, expand_y_bottom,
+                            expand_y_top, align_shift, sampler_name, scheduler,
+                            verbose, tag)
+        except Exception:
+            # RunPod не отдаёт текст ошибки ноды - рисуем его в картинку.
+            import traceback
+
+            from PIL import Image as _Image
+            from PIL import ImageDraw as _Draw
+
+            tb = traceback.format_exc()
+            print(f"[GirlRefine] ОШИБКА:\n{tb}")
+            img = _Image.new("RGB", (1600, 900), (20, 10, 10))
+            dr = _Draw.Draw(img)
+            for i, line in enumerate(tb.split("\n")[:45]):
+                dr.text((10, 10 + i * 19), line[:200], fill=(255, 120, 120))
+            out = torch.from_numpy(np.asarray(img).astype("float32") / 255.0)
+            return (out.unsqueeze(0), 0, 0)
+
+    @classmethod
+    def _run(cls, model, clip, vae, image, prompt, seed, steps, cfg,
+             refine_megapixels, crop_margin, feather, detector_path, girls_json,
+             detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
+             align_shift=True, sampler_name="euler", scheduler="simple",
+             verbose=False, tag=""):
+
+        if image is None or image.shape[0] == 0:
+            empty = torch.zeros((1, 8, 8, 3)) if image is None else image.clone()
+            return (empty, 0, 0)
+
+        import comfy.sample
+        import comfy.utils
+        from comfy_extras.nodes_qwen import TextEncodeQwenImageEditPlus
+        from comfy_extras.nodes_flux import FluxKontextMultiReferenceLatentMethod
+
+        scene = image[:1]
+        _, h, w, _ = scene.shape
+        _save_debug("scene", scene, tag)
+
+        # --- манифест из Godot -------------------------------------------------
+        girls = []
+        src_width = 0.0
+        if girls_json.strip():
+            try:
+                data = json.loads(girls_json)
+                if isinstance(data, dict):
+                    girls = data.get("girls", []) or []
+                    # src_width лежит в корне манифеста, а не внутри девушки.
+                    src_width = float(data.get("src_width", 0) or 0)
+                else:
+                    girls = list(data)
+            except Exception as exc:  # noqa: BLE001
+                print("[GirlRefine] манифест не разобран:", exc)
+                girls = []
+        if not girls:
+            if verbose:
+                print("[GirlRefine] манифест пуст - девочек не дорабатываем")
+            return (scene.clone(), 0, 0)
+
+        # Масштаб: координаты манифеста - в пикселях ИСХОДНИКА, сцена - крупнее.
+        scale = 1.0
+        if src_width > 0:
+            scale = w / src_width
+
+        # --- детекция фигур ----------------------------------------------------
+        # Детектируем по кропу вокруг 3D-бокса каждой девушки: полнокадровая
+        # детекция ненадёжна (фигура мелкая, после letterbox человек ~150 px и
+        # YOLO его не узнаёт - score 0.01). В кропе уверенность 0.85-0.95.
+        bgr = (scene[0, :, :, :3].detach().cpu().numpy() * 255.0) \
+            .clip(0, 255).astype(np.uint8)[:, :, ::-1].copy()
+
+        out = scene.clone()
+        refined = 0
+        prepared = []
+        for gi, girl in enumerate(girls):
+            anchor_src = girl.get("anchor", None)
+            if not anchor_src:
+                continue
+            anchor = (float(anchor_src[0]) * scale, float(anchor_src[1]) * scale)
+
+            # 3D-бокс девушки (в манифесте это [x, y, w, h]) -> угловой.
+            bbox_src = girl.get("bbox", None)
+            box3d = None
+            if bbox_src:
+                bx = float(bbox_src[0]) * scale
+                by = float(bbox_src[1]) * scale
+                bw = float(bbox_src[2]) * scale
+                bh = float(bbox_src[3]) * scale
+                box3d = (bx, by, bx + bw, by + bh)
+
+            # Детекция в кропе вокруг 3D-бокса.
+            det_box = None
+            det_score = 0.0
+            if box3d is not None:
+                det_box, det_score = _detect_person(bgr, box3d, anchor, w, h,
+                                                     detector_path, detector_conf,
+                                                     verbose)
+
+            if det_box is not None:
+                box = det_box
+                source = "det(%.2f)" % det_score
+            elif box3d is not None:
+                # YOLO девушку не увидел (за прутьями клетки / в тени) -
+                # берём 3D-бокс из манифеста.
+                box = box3d
+                source = "3d"
+            else:
+                continue
+            fig_box = box[:4]
+
+            # Расширяем бокс: YOLO обрезает конечности, прижатые к телу
+            # (кисти висят вдоль тела и выходят за силуэт). Без запаса кисти
+            # остаются за кропом - и refine их не дорисовывает.
+            bx1, by1, bx2, by2 = box[:4]
+            bw = bx2 - bx1
+            bh = by2 - by1
+            box = (bx1 - bw * expand_x,
+                   by1 - bh * expand_y_top,
+                   bx2 + bw * expand_x,
+                   by2 + bh * expand_y_bottom)
+
+            x1, y1, x2, y2 = _clip_box(box, w, h, margin=crop_margin)
+            cw = int(round(x2 - x1))
+            ch = int(round(y2 - y1))
+            if cw < 16 or ch < 16:
+                continue
+
+            # Грани кропа, лежащие на границе кадра: растушёвки там нет.
+            touch = (int(y1) <= 0, int(x1) + cw >= w,
+                     int(y1) + ch >= h, int(x1) <= 0)
+
+            # Кроп -> апскейл -> VAE -> кодирование.
+            # ФАЗА 1: кодируем ВСЕХ девушек, чтобы текстовый энкодер
+            # загрузился в VRAM один раз, а не по разу на девушку.
+            crop = scene[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
+            _save_debug("src_g%d" % (gi + 1), crop, tag)
+            total = int(refine_megapixels * 1024 * 1024)
+            f = math.sqrt(total / float(cw * ch))
+            tw = max(8, int(round(cw * f / 8.0)) * 8)
+            th = max(8, int(round(ch * f / 8.0)) * 8)
+            big = comfy.utils.common_upscale(crop.movedim(-1, 1), tw, th, "area",
+                                           "disabled")
+            big = big.movedim(1, -1)
+
+            cond_out = TextEncodeQwenImageEditPlus.execute(
+                clip, girl_prompt(girl, prompt), vae, big, None, None)
+            conditioning = _unwrap(cond_out)
+            method_out = FluxKontextMultiReferenceLatentMethod.execute(
+                conditioning, "index_timestep_zero")
+            conditioning = _unwrap(method_out)
+
+            latent = vae.encode(big[:, :, :, :3])
+            latent = comfy.sample.fix_empty_latent_channels(model, latent)
+            noise = comfy.sample.prepare_noise(latent, seed + gi)
+            prepared.append({
+                "gi": gi, "source": source, "cond": conditioning,
+                "latent": latent, "noise": noise, "box": (x1, y1, cw, ch),
+                "touch": touch, "fig_box": fig_box,
+            })
+
+        # ФАЗА 2: текстовый энкодер больше не нужен - выгружаем его, чтобы
+        # генератор (16 ГБ) сел в VRAM целиком и шёл без перекачки блоков.
+        if prepared:
+            _unload_text_encoders()
+
+        for task in prepared:
+            gi = task["gi"]
+            conditioning = task["cond"]
+            latent = task["latent"]
+            noise = task["noise"]
+            x1, y1, cw, ch = task["box"]
+            source = task["source"]
+            samples = comfy.sample.sample(
+                model, noise, steps, cfg, sampler_name, scheduler,
+                conditioning, conditioning, latent_image=latent,
+                denoise=1.0, disable_noise=False, seed=seed + gi,
+                callback=None, disable_pbar=True,
+            )
+            patch = vae.decode(samples)
+            _save_debug("out_g%d" % (gi + 1), patch, tag)
+
+            # Патч обратно в размер кропа и вклейка с растушёвкой
+            patch = comfy.utils.common_upscale(patch.movedim(-1, 1), cw, ch,
+                                              "area", "disabled")
+            patch = patch.movedim(1, -1)
+
+            # Компенсация сдвига фона: Qwen при перерисовке кропа слегка
+            # сдвигает фон, и на границе кропа получается ступенька ("фон едет").
+            # Ищем сдвиг только по КРАЯМ кропа, сдвигаем патч, освободившуюся
+            # полосу заливаем оригиналом (сценой).
+            if align_shift:
+                crop_np = _np_bgr(crop)
+                patch_np = _np_bgr(patch)
+                fb = None
+                if task.get("fig_box") is not None:
+                    bx1, by1, bx2, by2 = task["fig_box"]
+                    fb = (bx1 - x1, by1 - y1, bx2 - x1, by2 - y1)
+                if patch_np.shape != crop_np.shape:
+                    if verbose:
+                        print("[GirlRefine] патч %s != кроп %s - сдвиг не ищем"
+                              % (patch_np.shape, crop_np.shape), flush=True)
+                    patch_np = None
+                if patch_np is not None:
+                    dy, dx = _estimate_shift(crop_np, patch_np, fb, verbose)
+                else:
+                    dy, dx = 0, 0
+                if dy or dx:
+                    patch_np = _shift_and_fill(patch_np, crop_np, dy, dx)
+                    patch = torch.from_numpy(
+                        patch_np[:, :, ::-1].astype(np.float32) / 255.0
+                    ).unsqueeze(0).to(device=patch.device, dtype=patch.dtype)
+                    if verbose:
+                        print("[GirlRefine] фон сдвинут на %+d/%+d - патч "
+                              "сдвинут по сцене" % (dy, dx), flush=True)
+
+            m = _feather_mask(cw, ch, feather, out.device, out.dtype,
+                              touch=task["touch"])[None, :, :, None]
+            region = out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
+            out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :] = \
+                region * (1 - m) + patch * m
+            refined += 1
+            if verbose:
+                print(f"[GirlRefine] девушка {gi + 1}: источник={source} "
+                      f"crop=({int(x1)},{int(y1)},{cw}x{ch})")
+
+        return (out, refined, len(girls))
+
+
+def _unwrap(out):
+    """Достать conditioning из результата execute().
+
+    Штатные ноды возвращают io.NodeOutput, внутри которого лежит
+    args = (conditioning,), а conditioning - это СПИСОК словарей.
+    Нужен сам список, а не словарь.
+    """
+    if hasattr(out, "args"):
+        out = out.args
+    if isinstance(out, (tuple, list)) and len(out) == 1:
+        out = out[0]
+    return out
+
+
+# "Работа с залом" - только для девушек, которые смотрят в камеру. Той, что
+# стоит спиной, такое не скажешь: Qwen тогда развернёт её и сломает кадр.
+#
+# Формулировка про танец УБРАНА ("as if dancing for the room"): это прямое
+# приглашение модели переделать позу - Qwen перерисовывала девушку и
+# дорисовывала рядом вторую фигуру. Остаёмся на взгляде и улыбке.
+ENGAGE = (
+    " She looks straight into the camera with a warm confident smile."
+)
+
+# ЖЕСТЫ "для зала". Приходят из манифеста съёмки (поле "gesture") - там же
+# решается, крупный ли план: жест ставится только близко к камере и когда
+# девушка повёрнута к ней (иначе жест не читается).
+#
+# В 3D руки уже подняты (позы с рукой вверх) - иначе Qwen сначала стянет
+# руки на пояс, а жест пририсует куда-то в сторону.
+GESTURES = {
+    "v_sign": " She holds one hand up beside her face with two fingers raised "
+              "in a V sign.",
+    "heart": " She forms a heart shape with both hands in front of her chest.",
+    # Без слов "towards the camera" / "at the camera": Qwen реагирует на них
+    # крупным планом лица (пробный "blows a kiss towards the camera" уводил
+    # камеру к лицу).
+    "wave": " She raises one hand and gives a friendly wave, her open palm "
+            "facing forward.",
+}
+
+
+# ВИД СО СПИНЫ. Тут Qwen ведёт себя иначе: базовый промпт говорит "the same
+# face", и модель разворачивает девушку через плечо (лицо появляется там, где
+# его быть не должно) - получается "3/4" вместо спины. Поэтому для спины:
+#   * из базового промпта выкидываем "the same face," - лица в кадре нет;
+#   * прямо говорим: спиной к камере, лицо не видно, голову не поворачивать;
+#   * говорим про волосы (в исходнике их видно со спины) - Qwen рисует
+#     девушку без волос, когда голову не видно.
+BACK_VIEW = (
+    " She is seen from behind, with her back to the camera: her face is not "
+    "visible at all and her head is not turned. Her long hair falls down her back."
+)
+
+
+def girl_prompt(girl, base):
+    """Промпт для конкретной девушки: базовый + "работа с залом" + жест."""
+    if not girl.get("facing_camera"):
+        return base.replace("the same face, ", "") + BACK_VIEW
+    out = base + ENGAGE
+    gesture = girl.get("gesture", "")
+    if gesture in GESTURES:
+        out += GESTURES[gesture]
+    return out
+
+
+NODE_CLASS_MAPPINGS = {"GirlRefinePlain": GirlRefinePlain}
+NODE_DISPLAY_NAME_MAPPINGS = {"GirlRefinePlain": "Girl Refine Plain (Qwen, per-edge feather)"}
