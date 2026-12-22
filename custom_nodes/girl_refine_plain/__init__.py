@@ -1284,7 +1284,7 @@ def girl_prompt(girl, base):
     жеста дорисовывала кисть, которой в кадре нет (третья рука в bar_close).
     В живой съёмке (кнопка в игре) девушка стоит в IDLE и жест ей задан.
     """
-    activity = ACTIVITY.get(str(girl.get("anim", "")), "")
+    # Живая съёмка (кнопка в игре) сама собирает текст для девушки и кладёт его в манифест (prompt_extra) - тогда промптом управляет игра, и ноду менять больше не нужно. Ниже - запасной путь для обычных манифестов.    activity = ACTIVITY.get(str(girl.get("anim", "")), "")    extra = str(girl.get("prompt_extra", ""))    if extra != "":        return base + extra
     if not girl.get("facing_camera"):
         if _is_back_view(girl):
             return base.replace("the same face, ", "") + BACK_VIEW + STANDING + activity
