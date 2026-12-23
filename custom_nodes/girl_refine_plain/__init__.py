@@ -1206,16 +1206,41 @@ STANDING = (
 #
 # В 3D руки уже подняты (позы с рукой вверх) - иначе Qwen сначала стянет
 # руки на пояс, а жест пририсует куда-то в сторону.
+# ЖЕСТ ЗАМЕНЯЕТ ПОЗУ, а не добавляется к ней. Для девушки с жестом
+# заморозка рук из базового промпта убирается - иначе Qwen оставляла бы
+# поднятые руки и жест не читался.
+#
+# "and her other arm hangs down at her side" - обязательная часть: без неё
+# Qwen дорисовывала лишнюю кисть рядом с жестом (третья рука в bar_close).
 GESTURES = {
     "v_sign": " She holds one hand up beside her face with two fingers raised "
-              "in a V sign.",
-    "heart": " She forms a heart shape with both hands in front of her chest.",
+              "in a V sign, and her other arm hangs down at her side.",
+    # Сердечко: обе руки перед грудью, локти опущены - не вверх.
+    "heart": " She makes a heart shape with both hands in front of her chest, "
+             "her elbows bent close to her body.",
+    # Третий жест - знак "ок": большой и указательный палец кольцом.
+    "ok": " She holds one hand up beside her face making an OK sign, her thumb "
+          "and index finger touching in a circle, and her other arm hangs "
+          "down at her side.",
     # Без слов "towards the camera" / "at the camera": Qwen реагирует на них
     # крупным планом лица (пробный "blows a kiss towards the camera" уводил
     # камеру к лицу).
     "wave": " She raises one hand and gives a friendly wave, her open palm "
-            "facing forward.",
+            "facing forward, and her other arm hangs down at her side.",
 }
+
+# ФРАЗА-ЗАМОРОЗКА ПОЗЫ РУК (из базового refine-промпта клиента). У девушки с
+# жестом она убирается: руки перерисовываются по жесту, а ноги и сапоги
+# остаются на месте (перерисовка ног = босые ноги).
+ARM_LOCK = (
+    "Her arms, her hands and her legs stay exactly where they are in the "
+    "input image, in the same position and the same angle, and her body "
+    "keeps the same pose."
+)
+ARM_KEEP_LEGS = (
+    "Her legs stay exactly where they are in the input image, in the same "
+    "position and the same angle, and her body keeps the same pose."
+)
 
 
 # ВИД СО СПИНЫ. Тут Qwen ведёт себя иначе: базовый промпт говорит "the same
@@ -1296,11 +1321,21 @@ def girl_prompt(girl, base):
             return base.replace("the same face, ", "") + BACK_VIEW + STANDING + activity
         # Флаг может быть неверным (старый манифест) - не утверждаем ракурс.
         return base.replace("the same face, ", "") + SAME_VIEW + STANDING + activity
-    out = base + ENGAGE + STANDING + activity
     gesture = girl.get("gesture", "")
-    if gesture in GESTURES and str(girl.get("anim", "")) == "idle":
+    if gesture in GESTURES:
+        # Жест ЗАМЕНЯЕТ позу. Три правки базы:
+        #   1) снимаем заморозку рук (ARM_LOCK -> остаются только ноги): жест
+        #      двигает руки, а заморозка держала их как в 3D-кадре (руки вверх);
+        #   2) убираем "the same pose" - жест это и есть смена позы рук;
+        #   3) не говорим "She is dancing." - это подталкивает Qwen поднять
+        #      руки вверх (отсюда были "руки вверх как на расстрел").
+        out = base.replace(ARM_LOCK, ARM_KEEP_LEGS)
+        out = out.replace("the same body, the same face, the same pose,",
+                          "the same body, the same face,")
+        out += ENGAGE + STANDING
         out += GESTURES[gesture]
-    return out
+        return out
+    return base + ENGAGE + STANDING + activity
 
 
 NODE_CLASS_MAPPINGS = {"GirlRefinePlain": GirlRefinePlain}
