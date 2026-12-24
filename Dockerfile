@@ -1,31 +1,23 @@
-# СЛОЙ ПРИЛОЖЕНИЯ (слой 2). Идёт FROM слоя весов: слой весов неизменен,
-# поэтому кэшируется на воркерах vast и пересобираться не будет.
-# Здесь только то, что меняется: ноды ComfyUI, наши ноды, пути к моделям,
-# воркер serverless.
-ARG WEIGHTS_IMAGE=ghcr.io/iboltaev/new_project/comfyui-weights:latest
-FROM ${WEIGHTS_IMAGE}
+# СЛОЙ КОДА (слой 3). Идёт FROM слоя библиотек.
+#
+# Здесь то, что меняется ЧАСТО: наши ноды, воркер vast, entrypoint, пути.
+# Слои ниже (веса, библиотеки) не трогаются -> кэш воркеров vast цел.
+ARG LIBS_IMAGE=ghcr.io/iboltaev/new_project/comfyui-libs:latest
+FROM ${LIBS_IMAGE}
 
 WORKDIR /comfyui
-
-# --- GGUF-ноды: UnetLoaderGGUF / CLIPLoaderGGUF ---------------------------
-ARG GH_HOST=github.com
-ARG GG_OWNER=city96
-ARG GG_NAME=comfyui-gguf
-RUN rm -rf /comfyui/custom_nodes/${GG_NAME} && git clone --depth 1 https://${GH_HOST}/${GG_OWNER}/${GG_NAME}.git /comfyui/custom_nodes/${GG_NAME} && pip install --no-cache-dir -r /comfyui/custom_nodes/${GG_NAME}/requirements.txt
-
-# --- Препроцессор глубины (нужен для ControlNet Depth) ---------------------
-ARG REPO_OWNER=Fannovel16
-ARG REPO_NAME=comfyui_controlnet_aux
-RUN rm -rf /comfyui/custom_nodes/${REPO_NAME} && git clone --depth 1 https://${GH_HOST}/${REPO_OWNER}/${REPO_NAME}.git /comfyui/custom_nodes/${REPO_NAME} && pip install --no-cache-dir -r /comfyui/custom_nodes/${REPO_NAME}/requirements.txt
 
 # --- Наши ноды: girl_refine_plain (детализация фигур) + vram_trim ---------
 COPY custom_nodes/girl_refine_plain /comfyui/custom_nodes/girl_refine_plain
 COPY custom_nodes/vram_trim /comfyui/custom_nodes/vram_trim
-RUN rm -rf /comfyui/custom_nodes/girl_refine_plain/__pycache__ /comfyui/custom_nodes/vram_trim/__pycache__
+RUN rm -rf /comfyui/custom_nodes/girl_refine_plain/__pycache__ \
+           /comfyui/custom_nodes/vram_trim/__pycache__
 
-# --- Пути к моделям: теперь они ВНУТРИ образа, а не на томе ---------------
-# На vast нет сетевого тома, поэтому все модели лежат в образе.
-RUN printf 'diffusion_models: models/unet/\nunet: models/unet/\nvae: models/vae/\ntext_encoders: models/clip/\nclip: models/clip/\ndetection: models/ultralytics/detect/\n' > /comfyui/extra_model_paths.yaml
+# --- Пути к моделям: они ВНУТРИ образа, тома на vast нет ------------------
+# Пишем файл ЦЕЛИКОМ (не дописываем): базовый образ runpod кладёт свой
+# extra_model_paths.yaml с путями на том /runpod-volume, которого тут нет.
+# Дубли ключей в YAML опаснее: ComfyUI возьмёт первый - старый путь.
+RUN printf 'runpod:\n  base_path: /comfyui/models/\n  diffusion_models: unet/\n  unet: unet/\n  vae: vae/\n  text_encoders: clip/\n  clip: clip/\n  detection: ultralytics/detect/\n  loras: loras/\n  controlnet: controlnet/\n  checkpoints: checkpoints/\n  clip_vision: clip_vision/\n  embeddings: embeddings/\n  upscale_models: upscale_models/\n  configs: configs/\n  vae_approx: vae_approx/\n  style_models: style_models/\n' > /comfyui/extra_model_paths.yaml
 
 # --- Пути в ноде: детектор и отладочные кадры ---------------------------
 # Нода GirlRefinePlain читает детектор из пути detector_path (задаётся
@@ -42,4 +34,4 @@ COPY entrypoint.sh /comfyui/entrypoint.sh
 RUN chmod +x /comfyui/entrypoint.sh
 
 EXPOSE 8080
-ENTRYPOINT [/comfyui/entrypoint.sh]
+ENTRYPOINT ["/comfyui/entrypoint.sh"]

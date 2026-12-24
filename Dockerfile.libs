@@ -1,0 +1,29 @@
+# СЛОЙ БИБЛИОТЕК (слой 2). Идёт FROM слоя весов.
+#
+# Здесь только то, что меняется РЕДКО: сторонние ComfyUI-ноды и их pip-пакеты.
+# Веса (слой 1) неизменны и кэшируются; код (слой 3) меняется часто.
+#
+# Почему отдельный слой: правка нашей ноды или воркера не должна тянуть за собой
+# переустановку ComfyUI-GGUF и controlnet_aux - они меняются раз в год.
+ARG WEIGHTS_IMAGE=ghcr.io/iboltaev/new_project/comfyui-weights:latest
+FROM ${WEIGHTS_IMAGE}
+
+WORKDIR /comfyui
+
+# --- GGUF-ноды: UnetLoaderGGUF / CLIPLoaderGGUF ---------------------------
+# Нам нужны именно они: модели лежат в .gguf, обычный UnetLoader их не видит.
+ARG GH_HOST=github.com
+ARG GG_OWNER=city96
+ARG GG_NAME=comfyui-gguf
+RUN rm -rf /comfyui/custom_nodes/${GG_NAME} && \
+    git clone --depth 1 https://${GH_HOST}/${GG_OWNER}/${GG_NAME}.git /comfyui/custom_nodes/${GG_NAME} && \
+    pip install --no-cache-dir -r /comfyui/custom_nodes/${GG_NAME}/requirements.txt
+
+# --- Препроцессор глубины (нужен для ControlNet Depth) ---------------------
+ARG REPO_OWNER=Fannovel16
+ARG REPO_NAME=comfyui_controlnet_aux
+RUN rm -rf /comfyui/custom_nodes/${REPO_NAME} && \
+    git clone --depth 1 https://${GH_HOST}/${REPO_OWNER}/${REPO_NAME}.git /comfyui/custom_nodes/${REPO_NAME} && \
+    pip install --no-cache-dir -r /comfyui/custom_nodes/${REPO_NAME}/requirements.txt
+
+# Слой библиотек закрыт. Dockerfile (слой 3, код) идёт FROM этого образа.

@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'Dockerfile'
+      - 'Dockerfile.libs'
       - 'Dockerfile.weights'
       - 'custom_nodes/girl_refine_plain/**'
       - 'custom_nodes/vram_trim/**'
@@ -17,9 +18,11 @@ permissions:
 env:
   REGISTRY: ghcr.io
   OWNER: ${{ github.repository_owner }}
-  # Тег слоя весов: он неизменен (модели не меняются), поэтому слой
-  # кэшируется на воркерах vast. Меняем только если сменились модели.
+  # Теги слоёв. Каждый слой - свой тег: он неизменен, пока не меняются
+  # модели/библиотеки/код, и кэшируется на воркерах vast.
   WEIGHTS_TAG: v1
+  LIBS_TAG: v1
+  CODE_TAG: v1
 
 jobs:
   weights:
@@ -49,7 +52,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=weights
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-weights:${{ env.WEIGHTS_TAG }}
 
-  app:
+  libs:
     needs: weights
     runs-on: ubuntu-latest
     steps:
@@ -66,14 +69,43 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push app layer (FROM weights)
+      - name: Build and push libs layer
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.libs
+          push: true
+          build-args: |
+            WEIGHTS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-weights:${{ env.WEIGHTS_TAG }}
+          cache-from: type=gha,scope=libs
+          cache-to: type=gha,mode=max,scope=libs
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
+
+  code:
+    needs: libs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push code layer
         uses: docker/build-push-action@v5
         with:
           context: .
           file: Dockerfile
           push: true
           build-args: |
-            WEIGHTS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-weights:${{ env.WEIGHTS_TAG }}
-          cache-from: type=gha,scope=app
-          cache-to: type=gha,mode=max,scope=app
-          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:v1
+            LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
+          cache-from: type=gha,scope=code
+          cache-to: type=gha,mode=max,scope=code
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}
