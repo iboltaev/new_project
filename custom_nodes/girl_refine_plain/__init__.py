@@ -235,7 +235,7 @@ def _pick_box(anchor, boxes, radius_scale=1.5):
     return best
 
 
-DBG_DIR = "/runpod-volume/cropsqmask"
+DBG_DIR = os.environ.get("DBG_DIR", "/runpod-volume/cropsqmask")
 
 
 def _save_debug(name, tensor, tag):
@@ -739,7 +739,7 @@ def align(crop_bgr, patch_bgr, fig_box=None, verbose=False):
               flush=True)
     return warped, info
 
-ALIGN_LOG = "/runpod-volume/align_log.jsonl"
+ALIGN_LOG = os.environ.get("ALIGN_LOG", "/runpod-volume/align_log.jsonl")
 
 
 def _align_log(tag, gi, info):
@@ -865,7 +865,8 @@ class GirlRefinePlain:
                                "не обрезать руки и ноги."}),
                 "feather": ("INT", {"default": 24, "min": 0, "max": 512}),
                 "detector_path": ("STRING", {
-                    "default": "/runpod-volume/models/ultralytics/detect/yolo11s_640.onnx",
+                    "default": os.environ.get("DETECTOR_PATH",
+                              "/runpod-volume/models/ultralytics/detect/yolo11s_640.onnx"),
                     "multiline": False}),
                 "girls_json": ("STRING", {
                     "default": "",
