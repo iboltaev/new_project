@@ -1,68 +1,64 @@
 # СЛОЙ ВЕСОВ (слой 1). Модели не меняются -> слой неизменен -> кэшируется
-# на воркерах vast. Собирается ОДИН раз; второй Dockerfile идёт FROM него.
+# на воркерах vast и в GH Actions (повторная закачка 20 ГБ не тратит время).
 #
-# Базовый образ - ComfyUI на CUDA (тот же, что у RunPod, чтобы ноды и пути
-# к моделям совпадали). GGUF-ноды (UnetLoaderGGUF / CLIPLoaderGGUF) и
-# controlnet_aux ставит слой приложения.
+# ВСЕ ВЕСА - С HUGGINGFACE, БЕЗ КЛЮЧЕЙ И БЕЗ СЕКРЕТОВ:
+#   UNET  ChrisColeTech/qwen-image-edit-uncensored-GGUF
+#         split/diffusion_models/qwen-image-edit-2511-uncensored-Q6_K.gguf
+#   CLIP  там же, split/text_encoders/Qwen2.5-VL-7B-Instruct-q4_0.gguf
+#   VAE   там же, split/vae/qwen_image_vae.safetensors
+#   ONNX  giangndm/yolo11-onnx, yolo11s_640.onnx (сырой, без NMS - NMS
+#         делает сама нода GirlRefinePlain; файл байт-в-байт тот же, что
+#         лежал на томе RunPod: 38030388 байт).
+#
+# Базовый образ - ComfyUI на CUDA (тот же, что у RunPod: те же ноды, те же пути
+# к моделям). GGUF-ноды (UnetLoaderGGUF / CLIPLoaderGGUF) и controlnet_aux
+# ставит слой приложения.
 FROM runpod/worker-comfyui:5.10.0-base
 
 ARG HF_HOME=/comfyui/.cache/huggingface
 ENV HF_HOME=/comfyui/.cache/huggingface
 
-# Каталог моделей ВНУТРИ образа (в RunPod это был том /runpod-volume).
-# На vast тома нет - модели едут в образ, поэтому пути переопределяются
-# в extra_model_paths.yaml слоя приложения.
 RUN mkdir -p /comfyui/models/unet /comfyui/models/clip /comfyui/models/vae \
              /comfyui/models/ultralytics/detect
 
-# --- UNet: Qwen-Image-Edit-2511 Q6_K (GGUF) ---------------------------------
-# Файл "uncensored" брали с HuggingFace; если конкретный репозиторий недоступен,
-# кладём обычный Q6_K из unsloth/Qwen-Image-Edit-2511-GGUF (тот же UNet,
-# без разблокировки) - правку делает переменная ниже.
-ARG UNET_REPO=unsloth/Qwen-Image-Edit-2511-GGUF
-ARG UNET_FILE=qwen-image-edit-2511-Q6_K.gguf
-RUN python -c "import os; os.environ['HF_HUB_ENABLE_HF_TRANSFER']='1'; \
-from huggingface_hub import hf_hub_download; \
+# hf_hub_download уже есть в базовом образе (comfy ставит huggingface_hub).
+# Каждая модель - отдельный RUN, то есть отдельный слой Docker: прерванная
+# закачка не портит уже собранные слои.
+#
+# --- UNET (16 ГБ): Qwen-Image-Edit-2511 uncensored Q6_K --------------------
+ARG UNET_REPO=ChrisColeTech/qwen-image-edit-uncensored-GGUF
+ARG UNET_FILE=split/diffusion_models/qwen-image-edit-2511-uncensored-Q6_K.gguf
+RUN python -c "import os; from huggingface_hub import hf_hub_download; \
 p = hf_hub_download(repo_id=os.environ['UNET_REPO'], filename=os.environ['UNET_FILE'], \
-                    local_dir='/comfyui/models/unet'); \
-os.rename(p, '/comfyui/models/unet/qwen-image-edit-2511-Q6_K.gguf'); \
-print('UNet ok')"
+                    local_dir='/tmp/w'); \
+os.rename(p, '/comfyui/models/unet/qwen-image-edit-2511-uncensored-Q6_K.gguf'); \
+import shutil; shutil.rmtree('/tmp/w', ignore_errors=True); print('UNet ok')"
 
-# --- CLIP: Qwen2.5-VL-7B-Instruct Q4_0 (GGUF) -------------------------------
-ARG CLIP_REPO=unsloth/Qwen2.5-VL-7B-Instruct-GGUF
-ARG CLIP_FILE=Qwen2.5-VL-7B-Instruct-Q4_0.gguf
-RUN python -c "import os; os.environ['HF_HUB_ENABLE_HF_TRANSFER']='1'; \
-from huggingface_hub import hf_hub_download; \
+# --- CLIP (4.2 ГБ): Qwen2.5-VL-7B-Instruct Q4_0 ---------------------------
+ARG CLIP_REPO=ChrisColeTech/qwen-image-edit-uncensored-GGUF
+ARG CLIP_FILE=split/text_encoders/Qwen2.5-VL-7B-Instruct-q4_0.gguf
+RUN python -c "import os; from huggingface_hub import hf_hub_download; \
 p = hf_hub_download(repo_id=os.environ['CLIP_REPO'], filename=os.environ['CLIP_FILE'], \
-                    local_dir='/comfyui/models/clip'); \
+                    local_dir='/tmp/w'); \
 os.rename(p, '/comfyui/models/clip/Qwen2.5-VL-7B-Instruct-q4_0.gguf'); \
-print('CLIP ok')"
+import shutil; shutil.rmtree('/tmp/w', ignore_errors=True); print('CLIP ok')"
 
-# --- VAE: qwen_image_vae.safetensors ----------------------------------------
-ARG VAE_REPO=Qwen/Qwen-Image
-ARG VAE_FILE=vae/diffusion_pytorch_model.safetensors
-RUN python -c "import os; os.environ['HF_HUB_ENABLE_HF_TRANSFER']='1'; \
-from huggingface_hub import hf_hub_download; \
+# --- VAE (242 МБ): qwen_image_vae.safetensors ----------------------------
+ARG VAE_REPO=ChrisColeTech/qwen-image-edit-uncensored-GGUF
+ARG VAE_FILE=split/vae/qwen_image_vae.safetensors
+RUN python -c "import os; from huggingface_hub import hf_hub_download; \
 p = hf_hub_download(repo_id=os.environ['VAE_REPO'], filename=os.environ['VAE_FILE'], \
-                    local_dir='/comfyui/models/vae'); \
+                    local_dir='/tmp/w'); \
 os.rename(p, '/comfyui/models/vae/qwen_image_vae.safetensors'); \
-print('VAE ok')"
+import shutil; shutil.rmtree('/tmp/w', ignore_errors=True); print('VAE ok')"
 
-# --- Детектор фигур: YOLO11 ONNX (class 0 = person) -------------------------
-# ultralytics отдаёт .pt; onnx-версию для ComfyUI-ноды экспортируем сами.
-ARG YOLO_REPO=ultralytics/assets
-ARG YOLO_FILE=yolo11s.pt
-RUN python -c "import os; os.environ['HF_HUB_ENABLE_HF_TRANSFER']='1'; \
-from huggingface_hub import hf_hub_download; \
+# --- Детектор фигур: YOLO11 ONNX 640 (сырой, NMS делает нода) ----------
+ARG YOLO_REPO=giangndm/yolo11-onnx
+ARG YOLO_FILE=yolo11s_640.onnx
+RUN python -c "import os; from huggingface_hub import hf_hub_download; \
 p = hf_hub_download(repo_id=os.environ['YOLO_REPO'], filename=os.environ['YOLO_FILE'], \
-                    local_dir='/tmp/yolo'); \
-print('YOLO ok', p)" && \
-pip install --no-cache-dir ultralytics==8.3.0 && \
-yolo export model=/tmp/yolo/yolo11s.pt format=onnx imgsz=640 opset=12 \
-      simplify=True dynamic=True \
-      name=yolo11s_640 \
-      nms=True && \
-cp /tmp/yolo/yolo11s_640.onnx /comfyui/models/ultralytics/detect/yolo11s_640.onnx && \
-rm -rf /tmp/yolo
+                    local_dir='/tmp/w'); \
+os.rename(p, '/comfyui/models/ultralytics/detect/yolo11s_640.onnx'); \
+import shutil; shutil.rmtree('/tmp/w', ignore_errors=True); print('detector ok')"
 
-# Слой весов закрыт. Дальше Dockerfile (слой 2) идёт FROM этого образа.
+# Слой весов закрыт. Dockerfile (слой 2) идёт FROM этого образа.

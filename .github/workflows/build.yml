@@ -44,8 +44,7 @@ jobs:
           context: .
           file: Dockerfile.weights
           push: true
-          # Кэш сборки: 20 ГБ весов качаются заново только если
-          # слоя нет в кэше GH.
+          # Кэш GH: 20 ГБ весов качаются заново только если слоя нет в кэше.
           cache-from: type=gha,scope=weights
           cache-to: type=gha,mode=max,scope=weights
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-weights:${{ env.WEIGHTS_TAG }}
