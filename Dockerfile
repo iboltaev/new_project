@@ -31,7 +31,16 @@ ENV DETECTOR_PATH=/comfyui/models/ultralytics/detect/yolo11s_640.onnx
 # Агент нового протокола vast serverless: слушает публичный порт воркера,
 # проверяет подпись запроса, перенаправляет его в локальный сервер модели
 # и отчитывается автоскейлеру. Без него run.vast.ai отдаёт 404.
-RUN pip install --no-cache-dir vastai
+# vastai ставим БЕЗ зависимостей: пакет тянет pillow==12.2.0, а это может
+# сломать ComfyUI. Ставим только то, что нужно агенту:
+#   anyio        - фреймворк PyWorker;
+#   psutil       - метрики (диск/память);
+#   pycryptodome - проверка подписи запроса (auth_data).
+# Проверка импорта на этапе сборки: если SDK не поднялся - падаем здесь,
+# а не на дорогом инстансе vast.
+RUN pip install --no-cache-dir --no-deps vastai \
+    && pip install --no-cache-dir anyio psutil pycryptodome \
+    && python -c "from vastai import Worker, WorkerConfig, Serverless; print('vastai SDK ok')"
 
 # --- Воркер vast serverless: принимает ComfyUI-граф, кладёт картинку ------
 # в input, отдаёт результат картинкой.
