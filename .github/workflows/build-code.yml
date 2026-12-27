@@ -1,0 +1,50 @@
+name: Build code layer
+# Слой КОДА (наши ноды, воркер, entrypoint) - быстрый: веса и библиотеки
+# не трогаем, их digest не меняется, и воркеры vast сохраняют кэш 20 ГБ.
+on:
+  push:
+    paths:
+      - 'Dockerfile'
+      - 'custom_nodes/**'
+      - 'worker/**'
+      - 'entrypoint.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: ${{ github.repository_owner }}
+  LIBS_TAG: v1
+  CODE_TAG: v1
+
+jobs:
+  code:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push code layer
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          build-args: |
+            LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
+          cache-from: type=gha,scope=code
+          cache-to: type=gha,mode=max,scope=code
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}

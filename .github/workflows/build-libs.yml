@@ -1,0 +1,46 @@
+name: Build libs layer
+# Слой БИБЛИОТЕК - только когда меняется Dockerfile.libs.
+on:
+  push:
+    paths:
+      - 'Dockerfile.libs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: ${{ github.repository_owner }}
+  WEIGHTS_TAG: v1
+  LIBS_TAG: v1
+
+jobs:
+  libs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push libs layer
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.libs
+          push: true
+          build-args: |
+            WEIGHTS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-weights:${{ env.WEIGHTS_TAG }}
+          cache-from: type=gha,scope=libs
+          cache-to: type=gha,mode=max,scope=libs
+          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
