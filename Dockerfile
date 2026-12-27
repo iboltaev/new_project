@@ -27,8 +27,14 @@ ENV DBG_DIR=/tmp/cropsqmask
 ENV ALIGN_LOG=/tmp/align_log.jsonl
 ENV DETECTOR_PATH=/comfyui/models/ultralytics/detect/yolo11s_640.onnx
 
+# --- PyWorker vast.ai -------------------------------------------------------
+# Агент нового протокола vast serverless: слушает публичный порт воркера,
+# проверяет подпись запроса, перенаправляет его в локальный сервер модели
+# и отчитывается автоскейлеру. Без него run.vast.ai отдаёт 404.
+RUN pip install --no-cache-dir vastai
+
 # --- Воркер vast serverless: принимает ComfyUI-граф, кладёт картинку ------
-# в input, отдаёт результат картинкой. Роут / - стандартный для vast.
+# в input, отдаёт результат картинкой.
 COPY worker /comfyui/worker
 COPY entrypoint.sh /comfyui/entrypoint.sh
 RUN chmod +x /comfyui/entrypoint.sh
