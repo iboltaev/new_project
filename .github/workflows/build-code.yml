@@ -46,5 +46,7 @@ jobs:
           build-args: |
             LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
           cache-from: type=gha,scope=code
-          cache-to: type=gha,mode=max,scope=code
+          # mode=min: кэшируем ТОЛЬКО новый слой кода. mode=max выкладывает
+          # в кэш и 20 ГБ базовых слоёв - выгрузка занимает 30+ минут.
+          cache-to: type=gha,mode=min,scope=code
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}
