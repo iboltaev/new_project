@@ -110,6 +110,37 @@ def _read_output(name):
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _collect_debug(max_bytes=6 * 1024 * 1024):
+    """Отладочные файлы ноды: лог выравнивания и кропы.
+
+    На RunPod они лежали на томе (/runpod-volume) и забирались клиентом с
+    S3. На vast тома нет - файлы пишутся в /tmp и умирают вместе с
+    инстансом, поэтому возвращаем их в ответе: клиент сохранит их локально.
+    """
+    out = {}
+    log = os.environ.get("ALIGN_LOG", "/tmp/align_log.jsonl")
+    try:
+        if os.path.isfile(log) and os.path.getsize(log) <= max_bytes:
+            with open(log, "rb") as f:
+                out["align_log.jsonl"] = base64.b64encode(f.read()).decode("ascii")
+    except Exception:
+        pass
+    base = os.environ.get("DBG_DIR", "/tmp/cropsqmask")
+    for root, _dirs, files in os.walk(base):
+        for fn in files:
+            full = os.path.join(root, fn)
+            try:
+                if os.path.getsize(full) > max_bytes:
+                    continue
+                with open(full, "rb") as f:
+                    blob = base64.b64encode(f.read()).decode("ascii")
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                out[rel] = blob
+            except Exception:
+                pass
+    return out
+
+
 def handle(payload):
     """Один запрос: workflow + images -> {images: [...]}."""
     payload = payload or {}
@@ -140,7 +171,12 @@ def handle(payload):
             out.append({"name": fn, "image": b64})
     if not out:
         return {"error": "пустой результат"}
-    return {"images": out}
+    # Отладочные файлы ноды - отдельным ключом, картинка остаётся в images.
+    try:
+        debug = _collect_debug()
+    except Exception:
+        debug = {}
+    return {"images": out, "debug": debug}
 
 
 def main():
