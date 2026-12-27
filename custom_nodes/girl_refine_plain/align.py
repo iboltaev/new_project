@@ -465,3 +465,222 @@ def align(crop_bgr, patch_bgr, fig_box=None, verbose=False):
                  sx, sy, dx, dy, info.get("seam_raw", -1), info.get("seam_new", -1)),
               flush=True)
     return warped, info
+
+
+# ============================================================================
+# НОВАЯ СХЕМА (24.12): метрика -> выравнивание -> перегенерация кропа.
+#
+# Старая схема искала характерные точки (Ши-Томаси) и подгоняла трансформацию
+# по ним. На периодичной текстуре (ковёр, плитка) матчер давал ложные
+# соответствия, и чебышёвский фит объяснял их глобальной РАСТЯЖКОЙ кропа
+# (на сломанном кадре sy=1.026 = 14 px разнобоя на краях).
+#
+# Теперь:
+#   1) трансформацию оцениваем БЕЗ точек - ECC по картам градиента;
+#   2) результат проверяем метрикой hit_rate - совпадением СИЛЬНЫХ РЁБЕР
+#      кропа и патча в зоне шва (кроп минус bbox фигуры);
+#   3) если метрика не проходит - кроп перерисовывается с новым seed.
+# ============================================================================
+
+EDGE_PCT = 97           # порог "сильных" рёбер (перцентиль модуля Шарра)
+HIT_RADIUS = 2          # допуск поиска партнёра ребра, px
+HIT_OK = 0.85           # порог: кроп вклеивается как есть. 0.86+ = съехало на пиксель (терпимо), <0.80 = брак
+HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
+ECC_ITERS = 500         # итераций ECC
+ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
+ECC_MAX_ROT_DEG = 0.5       # допустимый поворот, градусов
+
+
+def gradient_map(img_bgr):
+    """Модуль градиента Шарра - карта структуры (рёбра), а не текстуры.
+
+    ECC по карте градиентов устойчив к тому, что Qwen перерисовал текстуру и
+    яркость: совпадать должна СТРУКТУРА, а не краска.
+    """
+    import cv2
+    if img_bgr is None or img_bgr.size == 0:
+        return None
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Scharr(g, cv2.CV_32F, 1, 0)
+    gy = cv2.Scharr(g, cv2.CV_32F, 0, 1)
+    return cv2.magnitude(gx, gy)
+
+
+def edge_mask(img_bgr, pct=EDGE_PCT, mask=None):
+    """Сильные рёбра картинки: порог по перцентилю модуля Шарра.
+
+    mask=True - пиксели, которые МОЖНО считать (True = фон, False = фигура).
+    """
+    mag = gradient_map(img_bgr)
+    if mag is None:
+        return None
+    thr = float(np.percentile(mag, pct))
+    e = (mag >= thr).astype(np.uint8)
+    if mask is not None:
+        e[~mask] = 0
+    return e
+
+
+def seam_region(h, w, fig_box=None, touch=None, feather=24, pad=9):
+    """ЗОНА ШВА: кроп минус bbox фигуры (с запасом pad) минус полосы
+    растушёвки у тех краёв кропа, что лежат на краю кадра (там шва не видно).
+
+    Ширина зоны задаётся той же геометрией, по которой кроп и вырезается
+    (bbox + expand_x/expand_y + crop_margin), поэтому параметров ноль.
+    """
+    reg = np.ones((h, w), dtype=bool)
+    if fig_box is not None:
+        x1, y1, x2, y2 = [int(round(v)) for v in fig_box]
+        x1 = max(0, x1 - pad); y1 = max(0, y1 - pad)
+        x2 = min(w, x2 + pad); y2 = min(h, y2 + pad)
+        reg[y1:y2, x1:x2] = False
+    if touch is not None:
+        top, right, bottom, left = [bool(t) for t in touch]
+        if top:    reg[:feather, :] = False
+        if bottom: reg[max(0, h - feather):, :] = False
+        if left:   reg[:, :feather] = False
+        if right:  reg[:, max(0, w - feather):] = False
+    return reg
+
+
+def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT):
+    """Доля СИЛЬНЫХ рёбер кропа, нашедших партнёра в патче.
+
+    Партнёром считается сильное ребро патча в пределах radius px: рёбра
+    патча дилатируются на диск радиуса radius (зона допуска) и пересекаются
+    с рёбрами кропа.
+    """
+    import cv2
+    ec = edge_mask(crop_bgr, pct, None)
+    ep = edge_mask(patch_bgr, pct, None)
+    if ec is None or ep is None:
+        return None
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    ed = cv2.dilate(ep, k)
+    if region is not None:
+        ec = ec * region
+        ed = ed * region
+    total = int(ec.sum())
+    if total <= 0:
+        return None
+    return float((ec & ed).sum()) / float(total)
+
+
+def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
+            max_scale_dev=ECC_MAX_SCALE_DEV, max_rot=ECC_MAX_ROT_DEG):
+    """Оценка подобия (масштаб + сдвиг) по картам градиента, БЕЗ точек.
+
+    cv2.findTransformECC максимизирует нормированную корреляцию карт
+    градиента. Возвращает матрицу 2x3 в конвенции align.warp:
+    out(p) = patch(M p), то есть её можно скормить warp_affine напрямую.
+    """
+    import cv2
+    if crop_bgr is None or patch_bgr is None:
+        return None, -1.0
+    if crop_bgr.shape != patch_bgr.shape:
+        return None, -1.0
+    t = gradient_map(crop_bgr); i = gradient_map(patch_bgr)
+    if t is None or i is None:
+        return None, -1.0
+    m8 = None
+    if mask is not None:
+        m8 = (mask.astype(np.uint8) * 255)
+    M = np.eye(2, 3, dtype=np.float32)
+    try:
+        cc, M = cv2.findTransformECC(
+            t, i, M, cv2.MOTION_AFFINE,
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, iters, 1e-8), m8, 5)
+    except Exception:
+        return None, -1.0
+    a = np.asarray(M)[:2, :2]
+    det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
+    sc = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
+    rot = float(np.degrees(np.arctan2(a[1, 0], a[0, 0])))
+    if abs(sc - 1.0) > max_scale_dev or abs(rot) > max_rot:
+        return None, float(cc)
+    return np.asarray(M, dtype=np.float32), float(cc)
+
+
+def warp_affine(patch_bgr, crop_bgr, M):
+    """Применяет матрицу 2x3 в конвенции align.warp: out(p) = patch(M p).
+
+    Пустоты (за краем патча) заливаются пикселями оригинала - как в warp().
+    """
+    import cv2
+    h, w = crop_bgr.shape[:2]
+    A = np.asarray(M, dtype=np.float32)
+    out = cv2.warpAffine(patch_bgr, A, (w, h),
+                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+    xs = np.arange(w) * A[0, 0] + A[0, 2]
+    ys = np.arange(h) * A[1, 1] + A[1, 2]
+    bad_x = (xs < 0) | (xs > w - 1)
+    bad_y = (ys < 0) | (ys > h - 1)
+    if bad_x.any():
+        out[:, bad_x] = crop_bgr[:, bad_x]
+    if bad_y.any():
+        out[bad_y, :] = crop_bgr[bad_y, :]
+    return out
+
+
+def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
+    """Решает, вклеивать патч как есть или с выравниванием.
+
+    Возвращает (patch_to_paste, info). info["ok"] - можно вклеивать (метрика
+    прошла); если False - ноде надо перерисовать кроп с новым seed.
+    """
+    info = {"ok": True, "applied": "as-is"}
+    if crop_bgr is None or patch_bgr is None:
+        info["reason"] = "нет кропа/патча"
+        return patch_bgr, info
+    h, w = crop_bgr.shape[:2]
+    if crop_bgr.shape != patch_bgr.shape:
+        info["reason"] = "разные размеры"
+        return patch_bgr, info
+    figm = figure_mask(h, w, fig_box) if fig_box is not None else None
+    region = seam_region(h, w, fig_box, touch)
+    ec = edge_mask(crop_bgr, EDGE_PCT, figm)
+    n_edges = int((ec * region).sum()) if ec is not None else 0
+    info["edges"] = n_edges
+    if n_edges < HIT_MIN_EDGES:
+        info["reason"] = "мало рёбер в зоне шва - метрика не считается"
+        info["metric"] = None
+        return patch_bgr, info
+    m_raw = hit_rate(crop_bgr, patch_bgr, region)
+    info["metric_raw"] = round(float(m_raw), 4)
+    if m_raw >= HIT_OK:
+        info["ok"] = True
+        info["metric"] = round(float(m_raw), 4)
+        info["applied"] = "as-is"
+        return patch_bgr, info
+    # метрика не прошла - подбираем трансформацию (ECC по градиентам)
+    M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
+    info["cc"] = round(float(cc), 4) if cc is not None else None
+    best_patch = patch_bgr
+    best_metric = float(m_raw)
+    if M is not None:
+        warped = warp_affine(patch_bgr, crop_bgr, M)
+        m_new = hit_rate(crop_bgr, warped, region)
+        a = np.asarray(M)[:2, :2]
+        det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
+        info["sx"] = round(float(np.sqrt(abs(det))), 5) if det != 0.0 else 1.0
+        info["sy"] = info["sx"]
+        info["dx"] = round(float(M[0, 2]), 2)
+        info["dy"] = round(float(M[1, 2]), 2)
+        if m_new is not None:
+            info["metric_aligned"] = round(float(m_new), 4)
+            if m_new > best_metric:
+                best_metric = float(m_new)
+                best_patch = warped
+                info["applied"] = "ecc"
+        if best_metric >= HIT_OK and best_metric >= m_raw + 0.02:
+            info["ok"] = True
+            info["metric"] = round(best_metric, 4)
+            return best_patch, info
+    else:
+        info["reason"] = "ECC не сошёлся"
+    info["ok"] = False
+    info["metric"] = round(best_metric, 4)
+    info["need_redraw"] = True
+    return best_patch, info
+

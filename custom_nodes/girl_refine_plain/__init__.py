@@ -157,31 +157,43 @@ def _detect_person(bgr, box3d, anchor, w, h, model_path, conf=0.15, verbose=Fals
         if verbose:
             print("[GirlRefine] детекция не удалась:", exc)
         dets = []
+    # Выбор детекции (27.12): якорь должен лежать в САМОМ боксе.
+    # Раньше бокс раздувался на 25% (pad=0.25): у большого объекта (постер
+    # с фотографией) раздутый край дотягивался до якоря девушки, и в
+    # cage_both выбирался ПОСТЕР - в кадр вклеивался отрефайненный постер
+    # вместо девушки. Теперь:
+    #   1) якорь внутри бокса (pad=0);
+    #   2) при нескольких подходящих - ближайший по центру, а не с
+    #      максимальным score (score у постеров выше);
+    #   3) размер детекции сопоставим с bbox из манифеста;
+    #   4) если ничего не подошло - None, и кроп берётся по 3D-боксу:
+    #      девушка останется 3D, но чужая фигура не вклеится.
+    bw = box3d[2] - box3d[0]
+    bh = box3d[3] - box3d[1]
+    limit = 0.5 * max(bw, bh) + 60.0
+    inside = []
+    near = []
+    for d in dets:
+        db = (d[0] + cx1, d[1] + cy1, d[2] + cx1, d[3] + cy1, d[4])
+        ctr = _box_center(db)
+        dist = math.hypot(ctr[0] - anchor[0], ctr[1] - anchor[1])
+        w_dt = db[2] - db[0]
+        h_dt = db[3] - db[1]
+        size_ok = (w_dt <= 2.2 * bw + 40.0) and (h_dt <= 2.2 * bh + 60.0)
+        if _box_contains(db, anchor, pad=0.0):
+            inside.append((dist, db))
+        if size_ok and dist <= limit:
+            near.append((dist, db))
     best = None
     best_score = 0.0
-    for d in dets:
-        # координаты кропа -> координаты кадра
-        db = (d[0] + cx1, d[1] + cy1, d[2] + cx1, d[3] + cy1, d[4])
-        if _box_contains(db, anchor, pad=0.25) and db[4] > best_score:
-            best, best_score = db, db[4]
-    if best is None and dets:
-        # 3D-точка девушки выпала из бокса детекции: проход сцены (Qwen)
-        # перекомпоновывает кадр, и фигура стоит не там, где её ставил 3D.
-        # Тогда берём ближайшую по центру детекцию, а не устаревший 3D-бокс:
-        # по 3D-боксу кроп строится со смещением, девушка в нём обрезана
-        # краем и после refine остаётся двойной силуэт (idle_stage_back_two).
-        bw = box3d[2] - box3d[0]
-        bh = box3d[3] - box3d[1]
-        limit = 0.5 * max(bw, bh) + 60.0
-        best_d = 1e9
-        for d in dets:
-            db = (d[0] + cx1, d[1] + cy1, d[2] + cx1, d[3] + cy1, d[4])
-            cx, cy = _box_center(db)
-            dist = math.hypot(cx - anchor[0], cy - anchor[1])
-            if dist < best_d and dist <= limit:
-                best, best_d = db, dist
-        if best is not None:
-            best_score = best[4]
+    if inside:
+        inside.sort(key=lambda r: r[0])
+        best = inside[0][1]
+        best_score = best[4]
+    elif near:
+        near.sort(key=lambda r: r[0])
+        best = near[0][1]
+        best_score = best[4]
     return best, best_score
 
 
@@ -750,7 +762,8 @@ def _align_log(tag, gi, info):
     """
     try:
         import json as _json
-        rec = {"tag": tag, "girl": gi + 1}
+        import time as _time
+        rec = {"tag": tag, "girl": gi + 1, "ts": round(_time.time(), 3)}
         rec.update(info)
         line = _json.dumps(rec, ensure_ascii=False)
         try:
@@ -893,6 +906,11 @@ class GirlRefinePlain:
                                "и сдвигать патч по сцене, заливая освободившуюся "
                                "полосу оригиналом. Убирает ступеньку на границе "
                                "кропа, когда Qwen уводит фон."}),
+                "refine_attempts": ("INT", {
+                    "default": 5, "min": 1, "max": 8,
+                    "tooltip": "Сколько раз перерисовывать кроп с новым seed, если "
+                               "метрика шва не проходит (hit_rate ниже порога). "
+                               "1 = без перегенерации."}),
             },
             "optional": {
                 "negative": ("STRING", {
@@ -919,13 +937,13 @@ class GirlRefinePlain:
                 refine_megapixels, crop_margin, feather, detector_path, girls_json,
                 detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
                 align_shift=True, sampler_name="euler", scheduler="simple",
-                verbose=False, tag="", negative=""):
+                verbose=False, tag="", negative="", refine_attempts=5):
         try:
             return cls._run(model, clip, vae, image, prompt, seed, steps, cfg,
                             refine_megapixels, crop_margin, feather, detector_path,
                             girls_json, detector_conf, expand_x, expand_y_bottom,
                             expand_y_top, align_shift, sampler_name, scheduler,
-                            verbose, tag, negative)
+                            verbose, tag, negative, refine_attempts)
         except Exception:
             # RunPod не отдаёт текст ошибки ноды - рисуем его в картинку.
             import traceback
@@ -947,7 +965,7 @@ class GirlRefinePlain:
              refine_megapixels, crop_margin, feather, detector_path, girls_json,
              detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
              align_shift=True, sampler_name="euler", scheduler="simple",
-             verbose=False, tag="", negative=""):
+             verbose=False, tag="", negative="", refine_attempts=5):
 
         if image is None or image.shape[0] == 0:
             empty = torch.zeros((1, 8, 8, 3)) if image is None else image.clone()
@@ -967,7 +985,7 @@ class GirlRefinePlain:
         src_width = 0.0
         if girls_json.strip():
             try:
-                data = json.loads(girls_json)
+                data = json.loads(girls_json.lstrip("\ufeff"))
                 if isinstance(data, dict):
                     girls = data.get("girls", []) or []
                     # src_width лежит в корне манифеста, а не внутри девушки.
@@ -1111,59 +1129,91 @@ class GirlRefinePlain:
                 denoise=1.0, disable_noise=False, seed=seed + gi,
                 callback=None, disable_pbar=True,
             )
-            patch = vae.decode(samples)
-            _save_debug("out_g%d" % (gi + 1), patch, tag)
+            # --- НОВАЯ СХЕМА (24.12): метрика -> ECC -> перегенерация кропа ---
+            # Кроп перерисовывается с новым seed, пока метрика шва не пройдёт:
+            # иначе вклеивается патч, который Qwen "увёл", и на границе кропа
+            # получается ступенька ("фон едет").
+            crop_np = _np_bgr(task["crop"])
+            fb = None
+            if task.get("fig_box") is not None:
+                bx1, by1, bx2, by2 = task["fig_box"]
+                fb = (bx1 - x1, by1 - y1, bx2 - x1, by2 - y1)
+            attempts = max(1, int(refine_attempts))
+            best_patch = None
+            best_metric = -1.0
+            best_info = None
+            attempt = 0
+            for attempt in range(attempts):
+                seed_a = int(seed + gi + attempt * 1000)
+                noise_a = comfy.sample.prepare_noise(latent, seed_a)
+                samples = comfy.sample.sample(
+                    model, noise_a, steps, cfg, sampler_name, scheduler,
+                    conditioning, task.get("neg") or conditioning, latent_image=latent,
+                    denoise=1.0, disable_noise=False, seed=seed_a,
+                    callback=None, disable_pbar=True,
+                )
+                patch_t = vae.decode(samples)
+                _save_debug("out_g%d_a%d" % (gi + 1, attempt), patch_t, tag)
+                if attempt == 0:
+                    _save_debug("out_g%d" % (gi + 1), patch_t, tag)
+                # Патч обратно в размер кропа
+                patch_t = comfy.utils.common_upscale(patch_t.movedim(-1, 1), cw, ch,
+                                                    "area", "disabled")
+                patch_t = patch_t.movedim(1, -1)
+                patch_np = _np_bgr(patch_t)
+                if not align_shift:
+                    info = {"applied": False, "reason": "align_shift=off", "ok": True}
+                    cand = patch_np
+                else:
+                    cand, info = decide_patch(crop_np, patch_np, fb,
+                                              task["touch"], verbose)
+                info["attempt"] = attempt
+                info["seed"] = seed_a
+                info["crop"] = [int(cw), int(ch)]
+                info["fig_box"] = None if fb is None else [int(v) for v in fb]
+                _align_log(tag, gi, info)   # каждая попытка в лог
+                m_val = info.get("metric")
+                m_val = -1.0 if m_val is None else float(m_val)
+                if m_val > best_metric:
+                    best_metric = m_val
+                    best_patch = cand
+                    best_info = dict(info)
+                if verbose:
+                    print("[GirlRefine] девушка %d, попытка %d: %s"
+                          % (gi + 1, attempt + 1, info), flush=True)
+                if info.get("ok"):
+                    break
+            if best_info is None:
+                best_info = {"applied": False, "reason": "нет попыток"}
+            best_info["attempts"] = attempt + 1
+            best_info["metric_best"] = (round(best_metric, 4)
+                                          if best_metric >= 0 else None)
+            best_info["summary"] = True
+            _align_log(tag, gi, best_info)
+            # Вклеиваем ТОЛЬКО если выравнивание сошлось (ok=True).
+            # 27.12: в cage_both вклеивался патч с метрикой 0.03-0.11 - это
+            # был отрефайненный постер, наклеенный на стену. Лучше оставить
+            # девушку 3D, чем вклеить мусор.
+            if best_patch is not None and best_info.get("ok"):
+                patch = torch.from_numpy(
+                    best_patch[:, :, ::-1].astype(np.float32) / 255.0
+                ).unsqueeze(0).to(device=out.device, dtype=out.dtype)
+                _save_debug("out_g%d_used" % (gi + 1), patch, tag)
 
-            # Патч обратно в размер кропа и вклейка с растушёвкой
-            patch = comfy.utils.common_upscale(patch.movedim(-1, 1), cw, ch,
-                                              "area", "disabled")
-            patch = patch.movedim(1, -1)
-
-            # Компенсация сдвига фона: Qwen при перерисовке кропа слегка
-            # сдвигает фон, и на границе кропа получается ступенька ("фон едет").
-            # Ищем сдвиг+масштаб по КРАЯМ кропа (align.py), сдвигаем патч,
-            # освободившуюся полосу заливаем оригиналом (сценой).
-            if not align_shift:
-                _align_log(tag, gi, {"applied": False, "reason": "align_shift=off"})
-            if align_shift:
-                crop_np = _np_bgr(task["crop"])
-                patch_np = _np_bgr(patch)
-                fb = None
-                if task.get("fig_box") is not None:
-                    bx1, by1, bx2, by2 = task["fig_box"]
-                    fb = (bx1 - x1, by1 - y1, bx2 - x1, by2 - y1)
-                if patch_np.shape != crop_np.shape:
-                    if verbose:
-                        print("[GirlRefine] патч %s != кроп %s - сдвиг не ищем"
-                              % (patch_np.shape, crop_np.shape), flush=True)
-                    _align_log(tag, gi, {"applied": False, "reason": "разные размеры",
-                                         "patch": list(patch_np.shape),
-                                         "crop": list(crop_np.shape),
-                                         "patch_tensor": list(patch.shape),
-                                         "crop_tensor": list(task["crop"].shape)})
-                    patch_np = None
-                aligned = None
-                if patch_np is not None:
-                    aligned, ainfo = align(crop_np, patch_np, fb, verbose)
-                    ainfo["align_shift"] = True
-                    ainfo["crop"] = [int(cw), int(ch)]
-                    ainfo["fig_box"] = None if fb is None else [int(v) for v in fb]
-                    _align_log(tag, gi, ainfo)
-                    if verbose:
-                        print("[GirlRefine] девушка %d: выравнивание %s"
-                              % (gi + 1, ainfo), flush=True)
-                if aligned is not None:
-                    patch_np = aligned
-                    patch = torch.from_numpy(
-                        patch_np[:, :, ::-1].astype(np.float32) / 255.0
-                    ).unsqueeze(0).to(device=patch.device, dtype=patch.dtype)
-
-            m = _feather_mask(cw, ch, feather, out.device, out.dtype,
-                              touch=task["touch"])[None, :, :, None]
-            region = out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
-            out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :] = \
-                region * (1 - m) + patch * m
-            refined += 1
+                m = _feather_mask(cw, ch, feather, out.device, out.dtype,
+                                  touch=task["touch"])[None, :, :, None]
+                region = out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
+                out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :] = \
+                    region * (1 - m) + patch * m
+                refined += 1
+            elif best_patch is not None:
+                # Выравнивание не сошлось - патч НЕ вклеиваем (27.12: иначе
+                # в cage_both на стену попадал отрефайненный постер). Девушка
+                # остаётся 3D, но чужая фигура в кадр не попадает.
+                if verbose:
+                    print("[GirlRefine] девушка %d: НЕ вклеена (выравнивание "
+                          "не сошлось, метрика %s)" % (gi + 1, best_info.get("metric")),
+                          flush=True)
             if verbose:
                 print(f"[GirlRefine] девушка {gi + 1}: источник={source} "
                       f"crop=({int(x1)},{int(y1)},{cw}x{ch})")
@@ -1341,3 +1391,206 @@ def girl_prompt(girl, base):
 
 NODE_CLASS_MAPPINGS = {"GirlRefinePlain": GirlRefinePlain}
 NODE_DISPLAY_NAME_MAPPINGS = {"GirlRefinePlain": "Girl Refine Plain (Qwen, per-edge feather)"}
+
+
+# ============================================================================
+# НОВАЯ СХЕМА (24.12): метрика -> ECC -> перегенерация кропа.
+#
+# Старая схема искала характерные точки (Ши-Томаси) и подгоняла трансформацию
+# по ним. На периодичной текстуре (ковёр, плитка) матчер давал ложные
+# соответствия, и чебышёвский фит объяснял их глобальной РАСТЯЖКОЙ кропа
+# (в сломанном кадре sy=1.026 - это 14 px разнобоя на краях кропа).
+#
+# Теперь:
+#   1) трансформацию оцениваем БЕЗ точек - ECC по картам градиента;
+#   2) результат проверяем метрикой hit_rate - совпадением СИЛЬНЫХ РЁБЕР
+#      кропа и патча в зоне шва (кроп минус bbox фигуры);
+#   3) если метрика не проходит - кроп перерисовывается с новым seed.
+# ============================================================================
+
+EDGE_PCT = 97           # порог "сильных" рёбер (перцентиль модуля Шарра)
+HIT_RADIUS = 2          # допуск поиска партнёра ребра, px
+HIT_OK = 0.85           # порог: кроп вклеивается как есть. 0.86+ = съехало на пиксель (терпимо), <0.80 = брак
+HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
+ECC_ITERS = 500         # итераций ECC
+ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
+ECC_MAX_ROT_DEG = 0.5       # допустимый поворот, градусов
+
+
+def gradient_map(img_bgr):
+    """Модуль градиента Шарра - карта структуры (рёбра), а не текстуры."""
+    import cv2
+    if img_bgr is None or img_bgr.size == 0:
+        return None
+    g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Scharr(g, cv2.CV_32F, 1, 0)
+    gy = cv2.Scharr(g, cv2.CV_32F, 0, 1)
+    return cv2.magnitude(gx, gy)
+
+
+def edge_mask(img_bgr, pct=EDGE_PCT, mask=None):
+    """Сильные рёбра картинки: порог по перцентилю модуля Шарра."""
+    mag = gradient_map(img_bgr)
+    if mag is None:
+        return None
+    thr = float(np.percentile(mag, pct))
+    e = (mag >= thr).astype(np.uint8)
+    if mask is not None:
+        e[~mask] = 0
+    return e
+
+
+def seam_region(h, w, fig_box=None, touch=None, feather=24, pad=9):
+    """ЗОНА ШВА: кроп минус bbox фигуры (с запасом pad) минус полосы
+    растушёвки у тех краёв кропа, что лежат на краю кадра (там шва не видно).
+
+    Ширина зоны задаётся той же геометрией, по которой кроп и вырезается
+    (bbox + expand_x/expand_y + crop_margin), поэтому параметров ноль.
+    """
+    reg = np.ones((h, w), dtype=bool)
+    if fig_box is not None:
+        x1, y1, x2, y2 = [int(round(v)) for v in fig_box]
+        x1 = max(0, x1 - pad); y1 = max(0, y1 - pad)
+        x2 = min(w, x2 + pad); y2 = min(h, y2 + pad)
+        reg[y1:y2, x1:x2] = False
+    if touch is not None:
+        top, right, bottom, left = [bool(t) for t in touch]
+        if top:    reg[:feather, :] = False
+        if bottom: reg[max(0, h - feather):, :] = False
+        if left:   reg[:, :feather] = False
+        if right:  reg[:, max(0, w - feather):] = False
+    return reg
+
+
+def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT):
+    """Доля СИЛЬНЫХ рёбер кропа, нашедших партнёра в патче.
+
+    Партнёром считается сильное ребро патча в пределах radius px: рёбра
+    патча дилатируются на диск радиуса radius (зона допуска) и пересекаются
+    с рёбрами кропа.
+    """
+    import cv2
+    ec = edge_mask(crop_bgr, pct, None)
+    ep = edge_mask(patch_bgr, pct, None)
+    if ec is None or ep is None:
+        return None
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    ed = cv2.dilate(ep, k)
+    if region is not None:
+        ec = ec * region
+        ed = ed * region
+    total = int(ec.sum())
+    if total <= 0:
+        return None
+    return float((ec & ed).sum()) / float(total)
+
+
+def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
+            max_scale_dev=ECC_MAX_SCALE_DEV, max_rot=ECC_MAX_ROT_DEG):
+    """Оценка подобия (масштаб + сдвиг) по картам градиента, БЕЗ точек."""
+    import cv2
+    if crop_bgr is None or patch_bgr is None:
+        return None, -1.0
+    if crop_bgr.shape != patch_bgr.shape:
+        return None, -1.0
+    t = gradient_map(crop_bgr); i = gradient_map(patch_bgr)
+    if t is None or i is None:
+        return None, -1.0
+    m8 = None
+    if mask is not None:
+        m8 = (mask.astype(np.uint8) * 255)
+    M = np.eye(2, 3, dtype=np.float32)
+    try:
+        cc, M = cv2.findTransformECC(
+            t, i, M, cv2.MOTION_AFFINE,
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, iters, 1e-8), m8, 5)
+    except Exception:
+        return None, -1.0
+    a = np.asarray(M)[:2, :2]
+    det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
+    sc = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
+    rot = float(np.degrees(np.arctan2(a[1, 0], a[0, 0])))
+    if abs(sc - 1.0) > max_scale_dev or abs(rot) > max_rot:
+        return None, float(cc)
+    return np.asarray(M, dtype=np.float32), float(cc)
+
+
+def warp_affine(patch_bgr, crop_bgr, M):
+    """Применяет матрицу 2x3 в конвенции warp: out(p) = patch(M p)."""
+    import cv2
+    h, w = crop_bgr.shape[:2]
+    A = np.asarray(M, dtype=np.float32)
+    out = cv2.warpAffine(patch_bgr, A, (w, h),
+                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+    xs = np.arange(w) * A[0, 0] + A[0, 2]
+    ys = np.arange(h) * A[1, 1] + A[1, 2]
+    bad_x = (xs < 0) | (xs > w - 1)
+    bad_y = (ys < 0) | (ys > h - 1)
+    if bad_x.any():
+        out[:, bad_x] = crop_bgr[:, bad_x]
+    if bad_y.any():
+        out[bad_y, :] = crop_bgr[bad_y, :]
+    return out
+
+
+def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
+    """Решает, вклеивать патч как есть или с выравниванием.
+
+    Возвращает (patch_to_paste, info). info["ok"] - можно вклеивать;
+    если False - ноде надо перерисовать кроп с новым seed.
+    """
+    info = {"ok": True, "applied": "as-is"}
+    if crop_bgr is None or patch_bgr is None:
+        info["reason"] = "нет кропа/патча"
+        return patch_bgr, info
+    h, w = crop_bgr.shape[:2]
+    if crop_bgr.shape != patch_bgr.shape:
+        info["reason"] = "разные размеры"
+        return patch_bgr, info
+    figm = figure_mask(h, w, fig_box) if fig_box is not None else None
+    region = seam_region(h, w, fig_box, touch)
+    ec = edge_mask(crop_bgr, EDGE_PCT, figm)
+    n_edges = int((ec * region).sum()) if ec is not None else 0
+    info["edges"] = n_edges
+    if n_edges < HIT_MIN_EDGES:
+        info["reason"] = "мало рёбер в зоне шва - метрика не считается"
+        info["metric"] = None
+        return patch_bgr, info
+    m_raw = hit_rate(crop_bgr, patch_bgr, region)
+    info["metric_raw"] = round(float(m_raw), 4)
+    if m_raw >= HIT_OK:
+        info["ok"] = True
+        info["metric"] = round(float(m_raw), 4)
+        info["applied"] = "as-is"
+        return patch_bgr, info
+    M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
+    info["cc"] = round(float(cc), 4) if cc is not None else None
+    best_patch = patch_bgr
+    best_metric = float(m_raw)
+    if M is not None:
+        warped = warp_affine(patch_bgr, crop_bgr, M)
+        m_new = hit_rate(crop_bgr, warped, region)
+        a = np.asarray(M)[:2, :2]
+        det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
+        info["sx"] = round(float(np.sqrt(abs(det))), 5) if det != 0.0 else 1.0
+        info["sy"] = info["sx"]
+        info["dx"] = round(float(M[0, 2]), 2)
+        info["dy"] = round(float(M[1, 2]), 2)
+        if m_new is not None:
+            info["metric_aligned"] = round(float(m_new), 4)
+            if m_new > best_metric:
+                best_metric = float(m_new)
+                best_patch = warped
+                info["applied"] = "ecc"
+        if best_metric >= HIT_OK and best_metric >= m_raw + 0.02:
+            info["ok"] = True
+            info["metric"] = round(best_metric, 4)
+            return best_patch, info
+    else:
+        info["reason"] = "ECC не сошёлся"
+    info["ok"] = False
+    info["metric"] = round(best_metric, 4)
+    info["need_redraw"] = True
+    return best_patch, info
+
