@@ -65,4 +65,59 @@ done
 echo "COMFY_READY" >> "${MODEL_LOG_FILE}"
 echo "[entrypoint] модель готова, запускаем PyWorker"
 
+# --- окружение PyWorker --------------------------------------------------
+# Платформа vast для serverless-инстанса задаёт SERVERLESS, CONTAINER_ID,
+# PUBLIC_IPADDR, VAST_TCP_PORT_<порт>, WORKER_PORT, REPORT_ADDR. Но наш
+# образ - не vast base image, часть переменных ставим сами.
+export WORKER_PORT="${WORKER_PORT:-3000}"
+export REPORT_ADDR="${REPORT_ADDR:-https://run.vast.ai}"
+
+# Воркер слушает HTTPS: сертификат подписывает консоль vast на инстанс.
+# Без USE_SSL=true framework поднимает сервер без TLS - клиент такой URL
+# не примет.
+if [ "${USE_SSL:-true}" = "true" ]; then
+  if [ ! -f /etc/instance.crt ]; then
+    if [ -z "${CONTAINER_ID:-}" ]; then
+      echo "[entrypoint] нет CONTAINER_ID - сертификат не подписать, TLS выключаем"
+      export USE_SSL=false
+    else
+      cat > /tmp/openssl-san.cnf <<'EOF'
+[req]
+default_bits       = 2048
+distinguished_name = dn
+req_extensions     = v3_req
+prompt             = no
+[dn]
+C  = US
+ST = CA
+CN = pyworker.vast.ai
+[v3_req]
+basicConstraints = CA:FALSE
+keyUsage         = nonRepudiation, digitalSignature, keyEncipherment
+subjectAltName   = @alt_names
+[alt_names]
+IP.1 = 0.0.0.0
+EOF
+      if openssl req -newkey rsa:2048 -nodes -sha256 \
+           -keyout /etc/instance.key -out /etc/instance.csr -config /tmp/openssl-san.cnf; then
+        code=$(curl -sS -o /etc/instance.crt -w '%{http_code}' \
+          --header 'Content-Type: application/octet-stream' \
+          --data-binary @/etc/instance.csr \
+          -X POST "https://console.vast.ai/api/v0/sign_cert/?instance_id=${CONTAINER_ID}")
+        echo "[entrypoint] sign_cert -> ${code}"
+        if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
+          rm -f /etc/instance.crt
+          echo "[entrypoint] сертификат не подписан, TLS выключаем"
+          export USE_SSL=false
+        fi
+      else
+        export USE_SSL=false
+      fi
+    fi
+  fi
+else
+  export USE_SSL=false
+fi
+echo "[entrypoint] WORKER_PORT=${WORKER_PORT} USE_SSL=${USE_SSL} REPORT_ADDR=${REPORT_ADDR}"
+
 exec python /comfyui/worker/worker.py
