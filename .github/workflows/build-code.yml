@@ -54,11 +54,13 @@ jobs:
             --build-arg LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }} \
             --tag ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }} \
             --push \
-            --progress=plain . 2>&1 | tee /tmp/build.log
+            --progress=plain \
+            --cache-from type=gha,scope=code \
+            --cache-to type=gha,mode=min,scope=code \
+            . 2>&1 | tee /tmp/build.log
       - name: Показать хвост лога сборки
         if: failure()
         run: |
           echo "::error::сборка упала, хвост лога:"
           tail -60 /tmp/build.log >> $GITHUB_STEP_SUMMARY || true
           tail -60 /tmp/build.log || true
-          tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}
