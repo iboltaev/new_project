@@ -45,6 +45,19 @@ RUN set -eux; \
     test -f /comfyui/models/vae/qwen_image_vae.safetensors; \
     test -f /comfyui/models/ultralytics/detect/yolo11s_640.onnx
 
+# --- CLIP: конвертация, с которой рендер работал на RunPod ----------------
+# В слое весов лежит Qwen2.5-VL-7B-Instruct-q4_0.gguf из
+# ChrisColeTech/... - это ДРУГАЯ конвертация (4431389248 байт), не та, что
+# стояла в образе, где рендер работал. С ней TextEncodeQwenImageEditPlus
+# падает: "mat1 and mat2 shapes cannot be multiplied (720x1280 and 3840x1280)"
+# - у файла другой hidden_size. Подменяем на unsloth-овский (4444119936 байт),
+# он и был в pod-образе с рабочим рендером.
+RUN python -c "import os,shutil; from huggingface_hub import hf_hub_download; \
+p = hf_hub_download(repo_id='unsloth/Qwen2.5-VL-7B-Instruct-GGUF', filename='Qwen2.5-VL-7B-Instruct-Q4_0.gguf', local_dir='/tmp/w'); \
+dst = '/comfyui/models/clip/Qwen2.5-VL-7B-Instruct-q4_0.gguf'; \
+os.remove(dst); os.replace(p, dst); os.utime(dst, (0, 0)); \
+shutil.rmtree('/tmp/w', ignore_errors=True); \
+print('CLIP unsloth, bytes =', os.path.getsize(dst))"
 # --- Наши ноды: girl_refine_plain (детализация фигур) + vram_trim ---------
 COPY custom_nodes/girl_refine_plain /comfyui/custom_nodes/girl_refine_plain
 COPY custom_nodes/vram_trim /comfyui/custom_nodes/vram_trim
