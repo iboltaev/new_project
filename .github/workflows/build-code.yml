@@ -43,6 +43,9 @@ jobs:
           context: .
           file: Dockerfile
           push: true
+          # Подробный лог сборки: без него при падении шага не видно,
+          # на какой строке остановились.
+          outputs: type=image
           build-args: |
             LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
           cache-from: type=gha,scope=code
