@@ -38,17 +38,20 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push code layer
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          # Подробный лог сборки: без него при падении шага не видно,
-          # на какой строке остановились.
-          outputs: type=image
-          build-args: |
-            LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
-          # Кэш GHA выключен: он ронял сборку с "blob not found" (удалённые
-          # блобы кэша) и на каждом запуске висел на выгрузке. Сборка и так
-          # идёт ~10 минут, кэш тут ничего не даёт.
+        id: build
+        run: |
+          set -o pipefail
+          docker buildx build \
+            --context . \
+            --file Dockerfile \
+            --build-arg LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }} \
+            --tag ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }} \
+            --push \
+            --progress=plain 2>&1 | tee /tmp/build.log
+      - name: Показать хвост лога сборки
+        if: failure()
+        run: |
+          echo "::error::сборка упала, хвост лога:"
+          tail -60 /tmp/build.log | sed 's/%/%%/g' >> $GITHUB_OUTPUT
+          tail -60 /tmp/build.log >> $GITHUB_STEP_SUMMARY || true
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}
