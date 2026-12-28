@@ -42,16 +42,15 @@ jobs:
         run: |
           set -o pipefail
           docker buildx build \
-            --context . \
             --file Dockerfile \
             --build-arg LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }} \
             --tag ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }} \
             --push \
-            --progress=plain 2>&1 | tee /tmp/build.log
+            --progress=plain . 2>&1 | tee /tmp/build.log
       - name: Показать хвост лога сборки
         if: failure()
         run: |
           echo "::error::сборка упала, хвост лога:"
-          tail -60 /tmp/build.log | sed 's/%/%%/g' >> $GITHUB_OUTPUT
           tail -60 /tmp/build.log >> $GITHUB_STEP_SUMMARY || true
+          tail -60 /tmp/build.log || true
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}
