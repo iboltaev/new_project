@@ -55,6 +55,10 @@ class VRAMTrim:
             "required": {
                 "conditioning": ("CONDITIONING",),
                 "high_vram": ("BOOLEAN", {"default": True}),
+                # На карте с 48 ГБ (RTX PRO 5000) UNET 16 ГБ + текстовый
+                # энкодер 4.2 ГБ + VAE влезают с запасом - выгружать нечего,
+                # а выгрузка заставляет ComfyUI заново грузить энкодер.
+                "unload_text_encoder": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -64,8 +68,11 @@ class VRAMTrim:
     CATEGORY = "memory"
 
     @classmethod
-    def run(cls, conditioning, high_vram=True):
-        _unload_text_encoders()
+    def run(cls, conditioning, high_vram=True, unload_text_encoder=False):
+        if unload_text_encoder:
+            _unload_text_encoders()
+        else:
+            print("[VRAMTrim] текстовый энкодер оставляем в VRAM", flush=True)
         if high_vram:
             try:
                 import comfy.model_management as mm
