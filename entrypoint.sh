@@ -41,7 +41,7 @@ COMFY_PID=$!
 echo "[entrypoint] ComfyUI pid=${COMFY_PID}, ждём ответа"
 READY=0
 for i in $(seq 1 300); do
-  if curl -sf "http://127.0.0.1:${COMFY_PORT}/system_stats" > /dev/null 2>&1; then
+  if python /comfyui/worker/check_comfy.py "http://127.0.0.1:${COMFY_PORT}" > /dev/null 2>&1; then
     echo "[entrypoint] ComfyUI поднялся"
     READY=1
     break
@@ -74,7 +74,7 @@ MODEL_PID=$!
 echo "[entrypoint] model server pid=${MODEL_PID}"
 
 for i in $(seq 1 60); do
-  if curl -sf "http://127.0.0.1:${MODEL_SERVER_PORT}/health" > /dev/null 2>&1; then
+  if python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:${MODEL_SERVER_PORT}/health', timeout=5).status == 200 else 1)" > /dev/null 2>&1; then
     break
   fi
   sleep 1
@@ -118,10 +118,17 @@ IP.1 = 0.0.0.0
 EOF
       if openssl req -newkey rsa:2048 -nodes -sha256 \
            -keyout /etc/instance.key -out /etc/instance.csr -config /tmp/openssl-san.cnf; then
-        code=$(curl -sS -o /etc/instance.crt -w '%{http_code}' \
-          --header 'Content-Type: application/octet-stream' \
-          --data-binary @/etc/instance.csr \
-          -X POST "https://console.vast.ai/api/v0/sign_cert/?instance_id=${CONTAINER_ID}")
+        code=$(python -c "
+import urllib.request
+data = open('/etc/instance.csr','rb').read()
+req = urllib.request.Request('https://console.vast.ai/api/v0/sign_cert/?instance_id=${CONTAINER_ID}', data=data, headers={'Content-Type':'application/octet-stream'})
+try:
+    r = urllib.request.urlopen(req, timeout=60)
+    open('/etc/instance.crt','wb').write(r.read())
+    print(r.status)
+except Exception as exc:
+    print(0)
+")
         echo "[entrypoint] sign_cert -> ${code}"
         if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
           rm -f /etc/instance.crt

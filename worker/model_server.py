@@ -30,14 +30,22 @@ def _log(msg):
 
 
 def _ensure_comfy():
-    """Поднимает ComfyUI, если он ещё не отвечает."""
+    """Поднимает ComfyUI, если он ещё не отвечает.
+
+    Проверяем оба пути: в ComfyUI 0.34 /system_stats deprecated и уехал
+    под /api (28.12).
+    """
     import urllib.request
+    paths = ("/system_stats", "/api/system_stats")
     for _ in range(180):
-        try:
-            urllib.request.urlopen(COMFY_URL + "/system_stats", timeout=3)
-            return True
-        except Exception:
-            time.sleep(2)
+        for path in paths:
+            try:
+                with urllib.request.urlopen(COMFY_URL + path, timeout=3) as r:
+                    if 200 <= r.status < 300:
+                        return True
+            except Exception:
+                pass
+        time.sleep(2)
     return False
 
 
