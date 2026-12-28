@@ -7,6 +7,34 @@ FROM ${LIBS_IMAGE}
 
 WORKDIR /comfyui
 
+# --- ComfyUI: версия, совместимая с нашим GGUF-CLIP -----------------------
+# Базовый образ даёт ComfyUI 0.34.0 (сентябрь 2026), а ComfyUI-GGUF последний
+# раз обновлялся в январе 2026. Связка "0.34.0 + наш GGUF-CLIP" падает в
+# TextEncodeQwenImageEditPlus: "mat1 and mat2 shapes cannot be multiplied
+# (720x1280 and 3840x1280)" - рассинхрон сетки изображения между токенизатором
+# и vision tower. На RunPod рендер работал на ComfyUI 0.6.0 (декабрь 2025) -
+# возвращаем её. Torch ставит сам comfy install по требованиям этой версии.
+ARG COMFYUI_VERSION=0.6.0
+RUN /usr/bin/yes | comfy --workspace /comfyui install --version "${COMFYUI_VERSION}" --cuda-version 12.8 --nvidia \
+    && uv pip install -r /comfyui/requirements.txt \
+    && for spec in \
+         "https://github.com/city96/ComfyUI-GGUF comfyui-gguf" \
+         "https://github.com/Fannovel16/comfyui_controlnet_aux comfyui_controlnet_aux"; do \
+         set -- $spec; \
+         if [ ! -d "/comfyui/custom_nodes/$2" ]; then \
+           rm -rf "/comfyui/custom_nodes/$2"; \
+           git clone --depth 1 "$1" "/comfyui/custom_nodes/$2"; \
+         fi; \
+       done \
+    && uv pip install -r /comfyui/custom_nodes/comfyui-gguf/requirements.txt \
+    && uv pip install -r /comfyui/custom_nodes/comfyui_controlnet_aux/requirements.txt \
+    && uv pip install onnxruntime \
+    && python -c "import comfyui_version; print('ComfyUI', comfyui_version.__version__)" \
+    && test -f /comfyui/models/unet/qwen-image-edit-2511-uncensored-Q6_K.gguf \
+    && test -f /comfyui/models/clip/Qwen2.5-VL-7B-Instruct-q4_0.gguf \
+    && test -f /comfyui/models/vae/qwen_image_vae.safetensors \
+    && test -f /comfyui/models/ultralytics/detect/yolo11s_640.onnx
+
 # --- Наши ноды: girl_refine_plain (детализация фигур) + vram_trim ---------
 COPY custom_nodes/girl_refine_plain /comfyui/custom_nodes/girl_refine_plain
 COPY custom_nodes/vram_trim /comfyui/custom_nodes/vram_trim
