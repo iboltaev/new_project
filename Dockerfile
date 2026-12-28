@@ -12,6 +12,18 @@ FROM ${BASE_IMAGE}
 WORKDIR /comfyui
 
 
+# --- mmproj: vision-башня и проектор для Qwen2.5-VL -----------------------
+# Загрузчик ComfyUI-GGUF для qwen2vl ищет рядом с CLIP файл-проектор
+# (mmproj): без него визуальная башня остаётся без весов, и рендер падает
+# с "mat1 and mat2 shapes cannot be multiplied (720x1280 and 3840x1280)"
+# (в логе инстанса: "Can't find mmproj file for 'Qwen2.5-VL-7B-Instruct-q4_0.gguf'...").
+# Имя обязано содержать текстовый энкодер: qwen2.5-vl-7b-instruct + 'mmproj'.
+RUN set -eux; \
+    for i in 1 2 3; do \
+      python -c "import urllib.request, os; url='https://huggingface.co/ChrisColeTech/qwen-image-edit-uncensored-GGUF/resolve/main/split/text_encoders/Qwen2.5-VL-7B-Instruct-mmproj-f16.gguf'; tmp='/tmp/mmproj.gguf'; urllib.request.urlretrieve(url, tmp); print('skachedano', os.path.getsize(tmp)); dst='/comfyui/models/clip/Qwen2.5-VL-7B-Instruct-mmproj-f16.gguf'; os.replace(tmp, dst); os.utime(dst, (0, 0)); print('mmproj ok', os.path.getsize(dst))" && break; \
+      echo "mmproj: attempt $i failed, retry"; sleep 15; \
+    done; \
+    test -f /comfyui/models/clip/Qwen2.5-VL-7B-Instruct-mmproj-f16.gguf
 # --- Наши ноды: girl_refine_plain (детализация фигур) + vram_trim ---------
 COPY custom_nodes/girl_refine_plain /comfyui/custom_nodes/girl_refine_plain
 COPY custom_nodes/vram_trim /comfyui/custom_nodes/vram_trim
