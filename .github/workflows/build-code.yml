@@ -48,8 +48,7 @@ jobs:
           outputs: type=image
           build-args: |
             LIBS_IMAGE=${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui-libs:${{ env.LIBS_TAG }}
-          cache-from: type=gha,scope=code
-          # mode=min: кэшируем ТОЛЬКО новый слой кода. mode=max выкладывает
-          # в кэш и 20 ГБ базовых слоёв - выгрузка занимает 30+ минут.
-          cache-to: type=gha,mode=min,scope=code
+          # Кэш GHA выключен: он ронял сборку с "blob not found" (удалённые
+          # блобы кэша) и на каждом запуске висел на выгрузке. Сборка и так
+          # идёт ~10 минут, кэш тут ничего не даёт.
           tags: ${{ env.REGISTRY }}/${{ env.OWNER }}/new_project/comfyui:${{ env.CODE_TAG }}

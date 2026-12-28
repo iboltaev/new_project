@@ -15,7 +15,7 @@ WORKDIR /comfyui
 # падает: "mat1 and mat2 shapes cannot be multiplied (720x1280 and 3840x1280)"
 # - у файла другой hidden_size. Подменяем на unsloth-овский (4444119936 байт),
 # он и был в pod-образе с рабочим рендером.
-RUN python -c "import urllib.request, os; \
+RUN set -eux; \    for i in 1 2 3; do \n      python -c "import urllib.request, os; \
 url = 'https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_0.gguf'; \
 tmp = '/tmp/clip.gguf'; \
 urllib.request.urlretrieve(url, tmp); \
