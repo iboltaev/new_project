@@ -26,7 +26,7 @@ fi
 for pid in $(pgrep -f "main.py" 2>/dev/null || true); do
   cmdline=$(tr '' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
   case "$cmdline" in
-    *"0.0.0.0"*|*"8080"*)
+    *"8080"*)
       echo "[entrypoint] гасим чужой ComfyUI (pid=$pid): $cmdline"
       kill "$pid" 2>/dev/null || true
       ;;
@@ -35,7 +35,7 @@ done
 
 # Случайный порт для ComfyUI, чтобы не конфликтовать.
 cd "${COMFY_DIR}"
-python main.py --listen 127.0.0.1 --port "${COMFY_PORT}" > >(tee -a /tmp/comfy.log) 2>&1 &
+python main.py --listen 0.0.0.0 --port "${COMFY_PORT}" > >(tee -a /tmp/comfy.log) 2>&1 &
 COMFY_PID=$!
 
 echo "[entrypoint] ComfyUI pid=${COMFY_PID}, ждём ответа"
