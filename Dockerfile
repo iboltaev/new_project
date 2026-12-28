@@ -1,26 +1,17 @@
-# СЛОЙ КОДА (слой 3). Идёт FROM слоя библиотек.
+# СЛОЙ КОДА поверх РАБОЧЕГО pod-образа (24.12.2026).
 #
-# Здесь то, что меняется ЧАСТО: наши ноды, воркер vast, entrypoint, пути.
-# Слои ниже (веса, библиотеки) не трогаются -> кэш воркеров vast цел.
-ARG LIBS_IMAGE=ghcr.io/iboltaev/new_project/comfyui-libs:latest
-FROM ${LIBS_IMAGE}
+# База - образ, в котором 21 кадр отрендерился на RunPod: ComfyUI 0.34.0
+# + CLIP unsloth/Qwen2.5-VL-7B-Instruct-Q4_0.gguf + UNET
+# unsloth/Qwen-Image-Edit-2511-GGUF. Базу менять нельзя: в новой сборке
+# CLIP берётся из ChrisColeTech (другая конвертация) и TextEncodeQwenImageEditPlus
+# падает с "mat1 and mat2 shapes cannot be multiplied (720x1280 and 3840x1280)"
+# - одинаково и на RunPod, и на vast.
+ARG BASE_IMAGE=ghcr.io/iboltaev/new_project/comfyui@sha256:4d615aeff2ed1c0148f949d571cdbe3d13a8af9a7348695545aaf1c5cb183a70
+FROM ${BASE_IMAGE}
 
 WORKDIR /comfyui
 
 
-# --- CLIP: конвертация, с которой рендер работал на RunPod ----------------
-# В слое весов лежит Qwen2.5-VL-7B-Instruct-q4_0.gguf из
-# ChrisColeTech/... - это ДРУГАЯ конвертация (4431389248 байт), не та, что
-# стояла в образе, где рендер работал. С ней TextEncodeQwenImageEditPlus
-# падает: "mat1 and mat2 shapes cannot be multiplied (720x1280 and 3840x1280)"
-# - у файла другой hidden_size. Подменяем на unsloth-овский (4444119936 байт),
-# он и был в pod-образе с рабочим рендером.
-RUN set -eux; \
-    for i in 1 2 3; do \
-      python -c "import urllib.request, os; url='https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_0.gguf'; tmp='/tmp/clip.gguf'; urllib.request.urlretrieve(url, tmp); print('skachedano', os.path.getsize(tmp)); dst='/comfyui/models/clip/Qwen2.5-VL-7B-Instruct-q4_0.gguf'; os.replace(tmp, dst); os.utime(dst, (0, 0)); print('CLIP unsloth ok', os.path.getsize(dst))" && break; \
-      echo "CLIP: attempt $i failed, retry"; sleep 15; \
-    done; \
-    test -f /comfyui/models/clip/Qwen2.5-VL-7B-Instruct-q4_0.gguf
 # --- Наши ноды: girl_refine_plain (детализация фигур) + vram_trim ---------
 COPY custom_nodes/girl_refine_plain /comfyui/custom_nodes/girl_refine_plain
 COPY custom_nodes/vram_trim /comfyui/custom_nodes/vram_trim
