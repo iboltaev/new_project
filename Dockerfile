@@ -26,6 +26,10 @@ RUN printf 'runpod:\n  base_path: /comfyui/models/\n  diffusion_models: unet/\n 
 ENV DBG_DIR=/tmp/cropsqmask
 ENV ALIGN_LOG=/tmp/align_log.jsonl
 ENV DETECTOR_PATH=/comfyui/models/ultralytics/detect/yolo11s_640.onnx
+# Порт ComfyUI фиксируем сами: базовый образ runpod задаёт свои 8080 и
+# перебивает наш запуск (28.12: ComfyUI поднялся на 0.0.0.0:8080 вместо
+# нашего 127.0.0.1:8188, и воркер не дошёл до ready).
+ENV COMFY_PORT=8188
 
 # --- PyWorker vast.ai -------------------------------------------------------
 # Агент нового протокола vast serverless: слушает публичный порт воркера,
@@ -49,4 +53,8 @@ COPY entrypoint.sh /comfyui/entrypoint.sh
 RUN chmod +x /comfyui/entrypoint.sh
 
 EXPOSE 8080
+# CMD базового образа ("python main.py --listen 0.0.0.0 --port 8080")
+# приводил к второму ComfyUI в контейнере. Сбрасываем его:
+# свой CMD мы не используем.
+CMD []
 ENTRYPOINT ["/comfyui/entrypoint.sh"]
