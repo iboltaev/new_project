@@ -1103,11 +1103,10 @@ class GirlRefinePlain:
 
             latent = vae.encode(big[:, :, :, :3])
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
-            noise = comfy.sample.prepare_noise(latent, seed + gi)
             prepared.append({
                 "gi": gi, "source": source, "cond": conditioning,
                 "neg": neg_cond,
-                "latent": latent, "noise": noise, "box": (x1, y1, cw, ch),
+                "latent": latent, "box": (x1, y1, cw, ch),
                 "touch": touch, "fig_box": fig_box, "crop": crop,
             })
 
@@ -1120,15 +1119,13 @@ class GirlRefinePlain:
             gi = task["gi"]
             conditioning = task["cond"]
             latent = task["latent"]
-            noise = task["noise"]
             x1, y1, cw, ch = task["box"]
             source = task["source"]
-            samples = comfy.sample.sample(
-                model, noise, steps, cfg, sampler_name, scheduler,
-                conditioning, task.get("neg") or conditioning, latent_image=latent,
-                denoise=1.0, disable_noise=False, seed=seed + gi,
-                callback=None, disable_pbar=True,
-            )
+            # Дубль первой попытки удалён (28.12): sample с шумом
+            # prepare_noise(latent, seed + gi) давал ровно тот же результат,
+            # что и attempt=0 в цикле ниже (тот же сид -> тот же шум), а его
+            # вывод нигде не использовался. Это был лишний полный форвард
+            # генератора на каждый кроп.
             # --- НОВАЯ СХЕМА (24.12): метрика -> ECC -> перегенерация кропа ---
             # Кроп перерисовывается с новым seed, пока метрика шва не пройдёт:
             # иначе вклеивается патч, который Qwen "увёл", и на границе кропа
