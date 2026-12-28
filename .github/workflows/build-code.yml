@@ -34,6 +34,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Освободить место на раннере
+        run: |
+          # Наш образ тянет ~35 ГБ слоёв (база + 20 ГБ весов + либы).
+          # Штатно на раннере свободно ~14 ГБ - этого не хватает, сборка
+          # падает с "No space left on device". Удаляем то, что не нужно.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift
+          df -h / | tail -1
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
