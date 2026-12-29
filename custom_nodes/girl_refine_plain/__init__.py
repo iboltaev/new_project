@@ -1456,8 +1456,11 @@ HIT_RADIUS = 2          # допуск поиска партнёра ребра,
 HIT_OK = 0.78           # порог метрики (новая, по размытым картам градиента)
 HIT_MIN = 0.30          # ниже - патч не из этой сцены (постер, чужой кадр): не вклеиваем
 METRIC_SIGMA = 0.7      # размытие карт градиента в метрике: патч после warp размазан
-ALIGN_STEP = 1.0        # шаг координатного спуска по сдвигу, px (делится пополам)
-ALIGN_SCALE_STEP = 0.01 # шаг координатного спуска по масштабу (делится пополам)
+ALIGN_MAX_SHIFT = 2     # больше 2 px сдвига не ищем: кроп вылезал за сцену
+ALIGN_MAX_SCALE = 0.005  # больше 0.5 % по масштабу не ищем (та же причина)
+ALIGN_SCALES = (0.997, 0.998, 0.999, 1.0, 1.001, 1.002, 1.003)
+ALIGN_NEAR_BEST = 0.01   # насколько метрика может быть хуже лучшей, чтобы взять
+                         # кандидата поменьше искажённого
 HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
 ECC_ITERS = 500         # итераций ECC
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
@@ -1614,10 +1617,19 @@ def warp_affine(patch_bgr, crop_bgr, M, fill=True):
 
 
 def _align_search(crop_bgr, patch_bgr, region, dx0, dy0, sc0):
-    """Максимизация метрики по (сдвиг, масштаб): координатный спуск.
+    """Выравнивание патча по (сдвиг, масштаб) с ЖЁСТКИМИ границами.
 
-    Шаг делится пополам три раза - этого хватает, чтобы дойти от оценки ECC
-    до точного выравнивания (оценка ECC расходилась с истиной на ~1.8 px).
+    Границы обязательны: метрика «доля рёбер кропа, нашедших партнёра в
+    патче» систематически завышается при увеличении масштаба патча (раздутые
+    рёбра патча перекрывают больше рёбер кропа), и без ограничения поиск
+    уезжал на масштаб +1.7 % и сдвиг 5 px - кроп вылезал из сцены.
+
+    Сдвиги только ЦЕЛЫЕ: дробный сдвиг передискретизирует патч и размывает
+    его рёбра (энергия сильных рёбер 23250 -> 22410), из-за чего метрика
+    падает даже на правильном выравнивании.
+
+    Среди кандидатов с метрикой не хуже лучшей минус ALIGN_NEAR_BEST берём
+    наименее искажённый: чем меньше сдвиг и отличие масштаба, тем лучше.
     """
     h, w = crop_bgr.shape[:2]
     cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
@@ -1629,27 +1641,36 @@ def _align_search(crop_bgr, patch_bgr, region, dx0, dy0, sc0):
         m = hit_rate(crop_bgr, warped, region)
         return (warped, float(m)) if m is not None else (None, -1.0)
 
-    best_w, best_m = score(dx0, dy0, sc0)
-    params = [dx0, dy0, sc0]
-    steps = [ALIGN_STEP, ALIGN_STEP, ALIGN_SCALE_STEP]
-    for _ in range(3):
-        for i in range(3):
-            for sgn in (-1, 1):
-                trial = list(params)
-                trial[i] += sgn * steps[i]
-                if trial[2] <= 0.0:
-                    continue
-                wimg, m = score(trial[0], trial[1], trial[2])
-                if m > best_m:
-                    best_m, best_w, params = m, wimg, trial
-        steps = [s / 2.0 for s in steps]
+    cands = []
+    base_dx = int(round(dx0))
+    base_dy = int(round(dy0))
+    for dy in range(base_dy - ALIGN_MAX_SHIFT, base_dy + ALIGN_MAX_SHIFT + 1):
+        for dx in range(base_dx - ALIGN_MAX_SHIFT, base_dx + ALIGN_MAX_SHIFT + 1):
+            wimg, m = score(dx, dy, 1.0)
+            if m is not None:
+                cands.append((float(m), dx, dy, 1.0, wimg))
+    if not cands:
+        return patch_bgr, -1.0, (dx0, dy0, sc0)
+    # масштаб подбираем при лучшем целом сдвиге
+    best_m, bdx, bdy, bsc, bw = max(cands, key=lambda c: c[0])
+    for sc in list(ALIGN_SCALES) + [sc0]:
+        if abs(sc - 1.0) > ALIGN_MAX_SCALE or abs(sc - bsc) < 1e-9:
+            continue
+        wimg, m = score(bdx, bdy, sc)
+        if m is not None and m > best_m:
+            best_m, bsc, bw = float(m), sc, wimg
+    # из почти равных по метрике берём наименее искажённый
+    near = [c for c in cands if c[0] >= best_m - ALIGN_NEAR_BEST]
+    if near:
+        near.sort(key=lambda c: (abs(c[1]) + abs(c[2]) + abs(c[3] - 1.0) * 1000.0, -c[0]))
+        best_m, bdx, bdy, bsc, bw = near[0]
     # Для ВКЛЕЙКИ отдаём warp с заливкой выпавших пикселей кропом (иначе по
     # краям патча будут чёрные полосы). Метрику считали без заливки - она
     # честнее (заливка подставляет пиксели сцены и завышает оценку).
-    T = np.array([[params[2], 0.0, cx - params[2] * cx + params[0]],
-                  [0.0, params[2], cy - params[2] * cy + params[1]]], dtype=np.float32)
+    T = np.array([[bsc, 0.0, cx - bsc * cx + bdx],
+                  [0.0, bsc, cy - bsc * cy + bdy]], dtype=np.float32)
     final = warp_affine(patch_bgr, crop_bgr, T, fill=True)
-    return final, best_m, tuple(params)
+    return final, best_m, (bdx, bdy, bsc)
 
 
 def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
