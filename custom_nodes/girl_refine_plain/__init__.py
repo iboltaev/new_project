@@ -1227,10 +1227,11 @@ class GirlRefinePlain:
                 info["crop"] = [int(cw), int(ch)]
                 info["fig_box"] = None if fb is None else [int(v) for v in fb]
                 _align_log(tag, gi, info)   # каждая попытка в лог
+                # Метрика выключена (29.12) - кандидаты не сравниваем,
+                # вклеивается единственная попытка.
                 m_val = info.get("metric")
-                m_val = -1.0 if m_val is None else float(m_val)
-                if m_val > best_metric:
-                    best_metric = m_val
+                if m_val is None or float(m_val) > best_metric:
+                    best_metric = -1.0 if m_val is None else float(m_val)
                     best_patch = cand
                     best_info = dict(info)
                 if verbose:
@@ -1254,8 +1255,8 @@ class GirlRefinePlain:
             # девушка (сцена: купальник, перекошенное лицо) хуже патча, а 20 с
             # GPU на попытки уходят впустую. Исключение - патч не из этой сцены
             # (метрика < HIT_MIN, напр. отрефайненный постер на стене в cage_both).
-            _mv = best_info.get("metric")
-            _can_paste = best_patch is not None and (_mv is None or _mv >= HIT_MIN)
+            # Метрика выключена (29.12): вклеиваем патч всегда.
+            _can_paste = best_patch is not None
             if _can_paste:
                 patch = torch.from_numpy(
                     best_patch[:, :, ::-1].astype(np.float32) / 255.0
@@ -1685,10 +1686,11 @@ def _align_search(crop_bgr, patch_bgr, region, dx0, dy0, sc0):
 
 
 def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
-    """Решает, вклеивать патч как есть или с выравниванием.
+    """Выравнивание патча по оценке ECC. МЕТРИКА ВЫКЛЮЧЕНА (29.12).
 
-    Возвращает (patch_to_paste, info). info["ok"] - можно вклеивать;
-    если False - ноде надо перерисовать кроп с новым seed.
+    Решение принимает только ECC: сдвиг + масштаб, патч вклеивается всегда.
+    Метрика (hit_rate) больше не считается: она надувалась увеличением
+    масштаба и рушила выравнивание (уход на 5 px и scale 1.7 %).
     """
     info = {"ok": True, "applied": "as-is"}
     if crop_bgr is None or patch_bgr is None:
@@ -1699,58 +1701,18 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
         info["reason"] = "разные размеры"
         return patch_bgr, info
     figm = figure_mask(h, w, fig_box) if fig_box is not None else None
-    region = seam_region(h, w, fig_box, touch)
-    ec = edge_mask(crop_bgr, EDGE_PCT, figm)
-    n_edges = int((ec * region).sum()) if ec is not None else 0
-    info["edges"] = n_edges
-    if n_edges < HIT_MIN_EDGES:
-        info["reason"] = "мало рёбер в зоне шва - метрика не считается"
-        info["metric"] = None
-        return patch_bgr, info
-    m_raw = hit_rate(crop_bgr, patch_bgr, region)
-    info["metric_raw"] = round(float(m_raw), 4)
-    # Выравнивание пробуем ВСЕГДА (29.12, решение пользователя): даже если
-    # патч «как есть» уже выше порога, после выравнивания метрика может
-    # вырасти - вклеивается лучший из двух.
-    # Выравнивание: сдвиг + масштаб. Оценку ECC дорабатываем локальным
-    # поиском ПО МЕТРИКЕ: ECC по картам модуля градиента (без знака) на
-    # периодичной текстуре давал ложный сдвиг (-2.8 px вместо -1 px), и
-    # warping по такой оценке УХУДШАЛ метрику (0.88 -> 0.70).
     M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
     info["cc"] = round(float(cc), 4) if cc is not None else None
-    hh, ww = crop_bgr.shape[:2]
-    dx0 = dy0 = 0.0
-    sc0 = 1.0
-    if M is not None:
-        a = np.asarray(M)[:2, :2]
-        det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
-        sc0 = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
-        # та же трансформация, но масштаб вокруг центра кропа + сдвиг
-        cx, cy = (ww - 1) / 2.0, (hh - 1) / 2.0
-        dx0 = float(M[0, 0] * cx + M[0, 1] * cy + M[0, 2]) - sc0 * cx
-        dy0 = float(M[1, 0] * cx + M[1, 1] * cy + M[1, 2]) - sc0 * cy
-    aligned, m_aligned, params = _align_search(crop_bgr, patch_bgr, region,
-                                                dx0, dy0, sc0)
-    info["dx"] = round(float(params[0]), 2)
-    info["dy"] = round(float(params[1]), 2)
-    info["sx"] = round(float(params[2]), 5)
-    info["sy"] = info["sx"]
-    info["metric_aligned"] = round(float(m_aligned), 4)
-    # Вклеиваем лучший: «как есть» или после выравнивания - что метрика выше.
-    best_patch = patch_bgr
-    best_metric = float(m_raw)
-    if m_aligned > best_metric:
-        best_metric = float(m_aligned)
-        best_patch = aligned
-        info["applied"] = "shift+scale"
-    else:
-        info["applied"] = "as-is"
-    if best_metric >= HIT_OK:
-        info["ok"] = True
-        info["metric"] = round(float(best_metric), 4)
-        return best_patch, info
-    info["ok"] = False
-    info["metric"] = round(float(best_metric), 4)
-    info["need_redraw"] = True
-    return best_patch, info
-
+    if M is None:
+        info["reason"] = "ECC не сошёлся - вклеиваем как есть"
+        return patch_bgr, info
+    a = np.asarray(M)[:2, :2]
+    det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
+    sc = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
+    info["sx"] = round(sc, 5)
+    info["sy"] = round(sc, 5)
+    info["dx"] = round(float(M[0, 2]), 2)
+    info["dy"] = round(float(M[1, 2]), 2)
+    info["applied"] = "ecc"
+    warped = warp_affine(patch_bgr, crop_bgr, M)
+    return warped, info
