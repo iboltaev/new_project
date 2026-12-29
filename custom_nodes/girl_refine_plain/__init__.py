@@ -968,6 +968,11 @@ class GirlRefinePlain:
              verbose=False, tag="", negative="", refine_attempts=5):
 
         if image is None or image.shape[0] == 0:
+            # Тайминги по этапам (28.12): где уходит время кадра.
+            _T = {"crop": 0.0, "clip": 0.0, "vae_enc": 0.0, "sample": 0.0,
+                  "decode": 0.0, "metric": 0.0, "paste": 0.0,
+                  "forwards": 0}
+            _t_all = time.time()
             empty = torch.zeros((1, 8, 8, 3)) if image is None else image.clone()
             return (empty, 0, 0)
 
@@ -1076,6 +1081,7 @@ class GirlRefinePlain:
             # Кроп -> апскейл -> VAE -> кодирование.
             # ФАЗА 1: кодируем ВСЕХ девушек, чтобы текстовый энкодер
             # загрузился в VRAM один раз, а не по разу на девушку.
+            _t = time.time()
             crop = scene[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
             _save_debug("src_g%d" % (gi + 1), crop, tag)
             total = int(refine_megapixels * 1024 * 1024)
@@ -1085,10 +1091,15 @@ class GirlRefinePlain:
             big = comfy.utils.common_upscale(crop.movedim(-1, 1), tw, th, "area",
                                            "disabled")
             big = big.movedim(1, -1)
+            _T["crop"] += time.time() - _t
 
+
+            _t = time.time()
             cond_out = TextEncodeQwenImageEditPlus.execute(
                 clip, girl_prompt(girl, prompt), vae, big, None, None)
             conditioning = _unwrap(cond_out)
+            _T["clip"] += time.time() - _t
+
             # Negative для refine-кропа: раньше сэмплер получал positive ==
             # negative, т.е. CFG был no-op и запреты не работали. При CFG>1
             # negative становится настоящим запретом (лишние руки, пальцы).
@@ -1101,8 +1112,11 @@ class GirlRefinePlain:
                 conditioning, "index_timestep_zero")
             conditioning = _unwrap(method_out)
 
+            _t = time.time()
             latent = vae.encode(big[:, :, :, :3])
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
+            _T["vae_enc"] += time.time() - _t
+
             prepared.append({
                 "gi": gi, "source": source, "cond": conditioning,
                 "neg": neg_cond,
@@ -1142,6 +1156,7 @@ class GirlRefinePlain:
             attempt = 0
             for attempt in range(attempts):
                 seed_a = int(seed + gi + attempt * 1000)
+                _t = time.time()
                 noise_a = comfy.sample.prepare_noise(latent, seed_a)
                 samples = comfy.sample.sample(
                     model, noise_a, steps, cfg, sampler_name, scheduler,
@@ -1149,7 +1164,12 @@ class GirlRefinePlain:
                     denoise=1.0, disable_noise=False, seed=seed_a,
                     callback=None, disable_pbar=True,
                 )
+                _T["sample"] += time.time() - _t
+                _T["forwards"] += 1
+                _t = time.time()
                 patch_t = vae.decode(samples)
+                _T["decode"] += time.time() - _t
+
                 _save_debug("out_g%d_a%d" % (gi + 1, attempt), patch_t, tag)
                 if attempt == 0:
                     _save_debug("out_g%d" % (gi + 1), patch_t, tag)
@@ -1162,8 +1182,11 @@ class GirlRefinePlain:
                     info = {"applied": False, "reason": "align_shift=off", "ok": True}
                     cand = patch_np
                 else:
+                    _t = time.time()
                     cand, info = decide_patch(crop_np, patch_np, fb,
                                               task["touch"], verbose)
+                    _T["metric"] += time.time() - _t
+
                 info["attempt"] = attempt
                 info["seed"] = seed_a
                 info["crop"] = [int(cw), int(ch)]
@@ -1191,6 +1214,7 @@ class GirlRefinePlain:
             # 27.12: в cage_both вклеивался патч с метрикой 0.03-0.11 - это
             # был отрефайненный постер, наклеенный на стену. Лучше оставить
             # девушку 3D, чем вклеить мусор.
+            _t = time.time()
             if best_patch is not None and best_info.get("ok"):
                 patch = torch.from_numpy(
                     best_patch[:, :, ::-1].astype(np.float32) / 255.0
@@ -1203,6 +1227,8 @@ class GirlRefinePlain:
                 out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :] = \
                     region * (1 - m) + patch * m
                 refined += 1
+                _T["paste"] += time.time() - _t
+
             elif best_patch is not None:
                 # Выравнивание не сошлось - патч НЕ вклеиваем (27.12: иначе
                 # в cage_both на стену попадал отрефайненный постер). Девушка
@@ -1215,6 +1241,14 @@ class GirlRefinePlain:
                 print(f"[GirlRefine] девушка {gi + 1}: источник={source} "
                       f"crop=({int(x1)},{int(y1)},{cw}x{ch})")
 
+        # Итог по времени: где ушли секунды кадра.
+        print(
+            "[GirlRefine] тайминги: кропы %.2fс | CLIP %.2fс | VAE-энкод %.2fс | "
+            "сэмплы %.2fс (%d форвардов) | декоды %.2fс | метрики %.2fс | "
+            "вклейка %.2fс | ВСЕГО В НОДЕ %.2fс"
+            % (_T["crop"], _T["clip"], _T["vae_enc"], _T["sample"],
+               _T["forwards"], _T["decode"], _T["metric"], _T["paste"],
+               time.time() - _t_all), flush=True)
         return (out, refined, len(girls))
 
 
