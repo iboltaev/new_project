@@ -1677,11 +1677,9 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
         return patch_bgr, info
     m_raw = hit_rate(crop_bgr, patch_bgr, region)
     info["metric_raw"] = round(float(m_raw), 4)
-    if m_raw >= HIT_OK:
-        info["ok"] = True
-        info["metric"] = round(float(m_raw), 4)
-        info["applied"] = "as-is"
-        return patch_bgr, info
+    # Выравнивание пробуем ВСЕГДА (29.12, решение пользователя): даже если
+    # патч «как есть» уже выше порога, после выравнивания метрика может
+    # вырасти - вклеивается лучший из двух.
     # Выравнивание: сдвиг + масштаб. Оценку ECC дорабатываем локальным
     # поиском ПО МЕТРИКЕ: ECC по картам модуля градиента (без знака) на
     # периодичной текстуре давал ложный сдвиг (-2.8 px вместо -1 px), и
@@ -1699,14 +1697,22 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
         cx, cy = (ww - 1) / 2.0, (hh - 1) / 2.0
         dx0 = float(M[0, 0] * cx + M[0, 1] * cy + M[0, 2]) - sc0 * cx
         dy0 = float(M[1, 0] * cx + M[1, 1] * cy + M[1, 2]) - sc0 * cy
-    best_patch, best_metric, params = _align_search(crop_bgr, patch_bgr, region,
-                                                     dx0, dy0, sc0)
+    aligned, m_aligned, params = _align_search(crop_bgr, patch_bgr, region,
+                                                dx0, dy0, sc0)
     info["dx"] = round(float(params[0]), 2)
     info["dy"] = round(float(params[1]), 2)
     info["sx"] = round(float(params[2]), 5)
     info["sy"] = info["sx"]
-    info["metric_aligned"] = round(float(best_metric), 4)
-    info["applied"] = "shift+scale"
+    info["metric_aligned"] = round(float(m_aligned), 4)
+    # Вклеиваем лучший: «как есть» или после выравнивания - что метрика выше.
+    best_patch = patch_bgr
+    best_metric = float(m_raw)
+    if m_aligned > best_metric:
+        best_metric = float(m_aligned)
+        best_patch = aligned
+        info["applied"] = "shift+scale"
+    else:
+        info["applied"] = "as-is"
     if best_metric >= HIT_OK:
         info["ok"] = True
         info["metric"] = round(float(best_metric), 4)
