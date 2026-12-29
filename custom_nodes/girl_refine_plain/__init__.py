@@ -968,12 +968,15 @@ class GirlRefinePlain:
              align_shift=True, sampler_name="euler", scheduler="simple",
              verbose=False, tag="", negative="", refine_attempts=5):
 
+        # Тайминги по этапам (28.12): где уходит время кадра.
+        # Счётчики инициализируем ДО ранних выходов, иначе в ветке с
+        # нормальной картинкой _T не определён (UnboundLocalError).
+        _T = {"crop": 0.0, "clip": 0.0, "vae_enc": 0.0, "sample": 0.0,
+              "decode": 0.0, "metric": 0.0, "paste": 0.0,
+              "forwards": 0}
+        _t_all = time.time()
+
         if image is None or image.shape[0] == 0:
-            # Тайминги по этапам (28.12): где уходит время кадра.
-            _T = {"crop": 0.0, "clip": 0.0, "vae_enc": 0.0, "sample": 0.0,
-                  "decode": 0.0, "metric": 0.0, "paste": 0.0,
-                  "forwards": 0}
-            _t_all = time.time()
             empty = torch.zeros((1, 8, 8, 3)) if image is None else image.clone()
             return (empty, 0, 0)
 
