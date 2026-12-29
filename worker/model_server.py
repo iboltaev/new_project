@@ -120,22 +120,43 @@ def _read_output(name):
         return base64.b64encode(f.read()).decode("ascii")
 
 
-def _collect_debug(max_bytes=6 * 1024 * 1024):
-    """Отладочные файлы ноды: лог выравнивания и кропы.
+def _collect_debug(max_bytes=6 * 1024 * 1024, tag=None):
+    """Отладочные файлы ноды: лог выравнивания и кропы ТОЛЬКО текущего кадра.
 
-    На RunPod они лежали на томе (/runpod-volume) и забирались клиентом с S3.
-    На vast тома нет - файлы пишутся в /tmp и умирают вместе с инстансом,
-    поэтому возвращаем их в ответе: клиент сохранит их локально.
+    Раньше отдавалась вся папка DBG_DIR, и ответ накапливался от кадра к
+    кадру: порт-форвард vast рвал тело после ~12 МБ, поэтому замер вставал
+    на третьем кадре. Теперь по тегу (имя кадра) берём только его
+    подкаталог и только его строки из align_log.jsonl.
     """
     out = {}
     log = os.environ.get("ALIGN_LOG", "/tmp/align_log.jsonl")
     try:
-        if os.path.isfile(log) and os.path.getsize(log) <= max_bytes:
-            with open(log, "rb") as f:
-                out["align_log.jsonl"] = base64.b64encode(f.read()).decode("ascii")
+        if os.path.isfile(log):
+            if tag or os.path.getsize(log) <= max_bytes:
+                with open(log, "rb") as f:
+                    raw = f.read().decode("utf-8", "replace")
+                if tag:
+                    keep = []
+                    for line in raw.splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if str(rec.get("tag") or "") == str(tag):
+                            keep.append(line)
+                    raw = "\n".join(keep)
+                out["align_log.jsonl"] = base64.b64encode(raw.encode("utf-8")).decode("ascii")
     except Exception:
         pass
-    base = os.environ.get("DBG_DIR", "/tmp/cropsqmask")
+    root_base = os.environ.get("DBG_DIR", "/tmp/cropsqmask")
+    base = root_base
+    if tag:
+        safe = os.path.basename(str(tag).replace("\\", "/").strip())
+        if safe and safe not in (".", ".."):
+            base = os.path.join(root_base, safe)
     for root, _dirs, files in os.walk(base):
         for fn in files:
             full = os.path.join(root, fn)
@@ -144,7 +165,7 @@ def _collect_debug(max_bytes=6 * 1024 * 1024):
                     continue
                 with open(full, "rb") as f:
                     blob = base64.b64encode(f.read()).decode("ascii")
-                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                rel = os.path.relpath(full, root_base).replace(os.sep, "/")
                 out[rel] = blob
             except Exception:
                 pass
@@ -187,9 +208,15 @@ def handle(payload):
             out.append({"name": fn, "image": b64})
     if not out:
         return {"error": "пустой результат"}
+    # Тег кадра: по нему отдаем только его отладочные файлы.
+    tag = ""
+    for _nid, _node in workflow.items():
+        if isinstance(_node, dict) and _node.get("class_type") == "GirlRefinePlain":
+            tag = str((_node.get("inputs") or {}).get("tag") or "")
+            break
     # Отладочные файлы ноды - отдельным ключом, картинка остаётся в images.
     try:
-        debug = _collect_debug()
+        debug = _collect_debug(tag=tag or None)
     except Exception:
         debug = {}
     return {"images": out, "debug": debug}
