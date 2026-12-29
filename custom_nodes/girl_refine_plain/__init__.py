@@ -1643,7 +1643,13 @@ def _align_search(crop_bgr, patch_bgr, region, dx0, dy0, sc0):
                 if m > best_m:
                     best_m, best_w, params = m, wimg, trial
         steps = [s / 2.0 for s in steps]
-    return best_w, best_m, tuple(params)
+    # Для ВКЛЕЙКИ отдаём warp с заливкой выпавших пикселей кропом (иначе по
+    # краям патча будут чёрные полосы). Метрику считали без заливки - она
+    # честнее (заливка подставляет пиксели сцены и завышает оценку).
+    T = np.array([[params[2], 0.0, cx - params[2] * cx + params[0]],
+                  [0.0, params[2], cy - params[2] * cy + params[1]]], dtype=np.float32)
+    final = warp_affine(patch_bgr, crop_bgr, T, fill=True)
+    return final, best_m, tuple(params)
 
 
 def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
