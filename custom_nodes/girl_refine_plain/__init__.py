@@ -24,6 +24,7 @@ cv2 уже есть в образе (тянется comfyui_controlnet_aux), н�
 import json
 import math
 import os
+import time
 
 import numpy as np
 import torch
