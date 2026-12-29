@@ -874,9 +874,16 @@ class GirlRefinePlain:
                 "refine_megapixels": ("FLOAT", {"default": 1.0, "min": 0.1,
                                                 "max": 8.0, "step": 0.1}),
                 "crop_margin": ("FLOAT", {
-                    "default": 0.08, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Запас вокруг фигуры (доля от её размера) - чтобы "
-                               "не обрезать руки и ноги."}),
+                    "default": 12.0, "min": 0.0, "max": 64.0, "step": 1.0,
+                    "tooltip": "Запас вокруг фигуры, ПИКСЕЛИ - чтобы не обрезать "
+                               "руки и ноги. Доля от размера кропа давала у высоких "
+                               "фигур +32 px пустоты сверху и снизу."}),
+                "crop_min_width": ("FLOAT", {
+                    "default": 0.4, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "Минимальная ширина кропа (доля от его высоты). У "
+                               "узких фигур (вид со спины) кроп был полосой 1:6, "
+                               "и в зоне шва оставалось 5 px - метрике не на "
+                               "что было держаться, выравнивание уезжало."}),
                 "feather": ("INT", {"default": 24, "min": 0, "max": 512}),
                 "detector_path": ("STRING", {
                     "default": os.environ.get("DETECTOR_PATH",
@@ -938,13 +945,14 @@ class GirlRefinePlain:
                 refine_megapixels, crop_margin, feather, detector_path, girls_json,
                 detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
                 align_shift=True, sampler_name="euler", scheduler="simple",
-                verbose=False, tag="", negative="", refine_attempts=5):
+                verbose=False, tag="", negative="", refine_attempts=5,
+                crop_min_width=0.4):
         try:
             return cls._run(model, clip, vae, image, prompt, seed, steps, cfg,
                             refine_megapixels, crop_margin, feather, detector_path,
                             girls_json, detector_conf, expand_x, expand_y_bottom,
                             expand_y_top, align_shift, sampler_name, scheduler,
-                            verbose, tag, negative, refine_attempts)
+                            verbose, tag, negative, refine_attempts, crop_min_width)
         except Exception:
             # RunPod не отдаёт текст ошибки ноды - рисуем его в картинку.
             import traceback
@@ -966,7 +974,8 @@ class GirlRefinePlain:
              refine_megapixels, crop_margin, feather, detector_path, girls_json,
              detector_conf, expand_x=0.20, expand_y_bottom=0.06, expand_y_top=0.02,
              align_shift=True, sampler_name="euler", scheduler="simple",
-             verbose=False, tag="", negative="", refine_attempts=5):
+             verbose=False, tag="", negative="", refine_attempts=5,
+             crop_min_width=0.4):
 
         # Тайминги по этапам (28.12): где уходит время кадра.
         # Счётчики инициализируем ДО ранних выходов, иначе в ветке с
@@ -1072,7 +1081,30 @@ class GirlRefinePlain:
                    bx2 + bw * expand_x,
                    by2 + bh * expand_y_bottom)
 
-            x1, y1, x2, y2 = _clip_box(box, w, h, margin=crop_margin)
+            # Минимальная ширина кропа (29.12): у фигуры, снятой со спины, кроп
+            # вырождался в полосу 1:6, и в зоне шва оставалось 5 px - метрике
+            # не на что было держаться, и выравнивание уезжало на пиксели.
+            if crop_min_width > 0:
+                min_w = crop_min_width * (box[3] - box[1])
+                if (box[2] - box[0]) < min_w:
+                    cx = (box[0] + box[2]) / 2.0
+                    nx1 = cx - min_w / 2.0
+                    nx2 = cx + min_w / 2.0
+                    if nx1 < 0:
+                        nx2 -= nx1
+                        nx1 = 0.0
+                    if nx2 > w:
+                        nx1 -= (nx2 - w)
+                        nx2 = float(w)
+                        if nx1 < 0:
+                            nx1 = 0.0
+                    box = (nx1, box[1], nx2, box[3])
+            # Запас вокруг фигуры - В ПИКСЕЛЯХ (29.12): доля от размера кропа
+            # давала у высоких фигур +32 px пустоты сверху и снизу.
+            x1 = max(0.0, box[0] - crop_margin)
+            y1 = max(0.0, box[1] - crop_margin)
+            x2 = min(float(w), box[2] + crop_margin)
+            y2 = min(float(h), box[3] + crop_margin)
             cw = int(round(x2 - x1))
             ch = int(round(y2 - y1))
             if cw < 16 or ch < 16:
