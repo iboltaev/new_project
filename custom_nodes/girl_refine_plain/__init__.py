@@ -1090,8 +1090,7 @@ class GirlRefinePlain:
             _save_debug("src_g%d" % (gi + 1), crop, tag)
             total = int(refine_megapixels * 1024 * 1024)
             f = math.sqrt(total / float(cw * ch))
-            tw = max(8, int(round(cw * f / 8.0)) * 8)
-            th = max(8, int(round(ch * f / 8.0)) * 8)
+            tw, th = _fit_upscale(cw, ch, f, total)
             big = comfy.utils.common_upscale(crop.movedim(-1, 1), tw, th, "area",
                                            "disabled")
             big = big.movedim(1, -1)
@@ -1219,7 +1218,13 @@ class GirlRefinePlain:
             # был отрефайненный постер, наклеенный на стену. Лучше оставить
             # девушку 3D, чем вклеить мусор.
             _t = time.time()
-            if best_patch is not None and best_info.get("ok"):
+            # Вклеиваем ЛУЧШИЙ патч (29.12, решение пользователя): невклеенная
+            # девушка (сцена: купальник, перекошенное лицо) хуже патча, а 20 с
+            # GPU на попытки уходят впустую. Исключение - патч не из этой сцены
+            # (метрика < HIT_MIN, напр. отрефайненный постер на стене в cage_both).
+            _mv = best_info.get("metric")
+            _can_paste = best_patch is not None and (_mv is None or _mv >= HIT_MIN)
+            if _can_paste:
                 patch = torch.from_numpy(
                     best_patch[:, :, ::-1].astype(np.float32) / 255.0
                 ).unsqueeze(0).to(device=out.device, dtype=out.dtype)
@@ -1232,14 +1237,17 @@ class GirlRefinePlain:
                     region * (1 - m) + patch * m
                 refined += 1
                 _T["paste"] += time.time() - _t
+                if not best_info.get("ok") and verbose:
+                    print("[GirlRefine] девушка %d: вклеена с метрикой %s "
+                          "(ниже порога %s, но это лучший результат)"
+                          % (gi + 1, best_info.get("metric"), HIT_OK), flush=True)
 
             elif best_patch is not None:
-                # Выравнивание не сошлось - патч НЕ вклеиваем (27.12: иначе
-                # в cage_both на стену попадал отрефайненный постер). Девушка
-                # остаётся 3D, но чужая фигура в кадр не попадает.
+                # Патч не из этой сцены (метрика < HIT_MIN) - не вклеиваем, иначе
+                # в cage_both на стену попадал отрефайненный постер.
                 if verbose:
-                    print("[GirlRefine] девушка %d: НЕ вклеена (выравнивание "
-                          "не сошлось, метрика %s)" % (gi + 1, best_info.get("metric")),
+                    print("[GirlRefine] девушка %d: НЕ вклеена (патч не из этой "
+                          "сцены, метрика %s)" % (gi + 1, best_info.get("metric")),
                           flush=True)
             if verbose:
                 print(f"[GirlRefine] девушка {gi + 1}: источник={source} "
@@ -1445,14 +1453,18 @@ NODE_DISPLAY_NAME_MAPPINGS = {"GirlRefinePlain": "Girl Refine Plain (Qwen, per-e
 
 EDGE_PCT = 97           # порог "сильных" рёбер (перцентиль модуля Шарра)
 HIT_RADIUS = 2          # допуск поиска партнёра ребра, px
-HIT_OK = 0.85           # порог: кроп вклеивается как есть. 0.86+ = съехало на пиксель (терпимо), <0.80 = брак
+HIT_OK = 0.78           # порог метрики (новая, по размытым картам градиента)
+HIT_MIN = 0.30          # ниже - патч не из этой сцены (постер, чужой кадр): не вклеиваем
+METRIC_SIGMA = 0.7      # размытие карт градиента в метрике: патч после warp размазан
+ALIGN_STEP = 1.0        # шаг координатного спуска по сдвигу, px (делится пополам)
+ALIGN_SCALE_STEP = 0.01 # шаг координатного спуска по масштабу (делится пополам)
 HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
 ECC_ITERS = 500         # итераций ECC
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
 ECC_MAX_ROT_DEG = 0.5       # допустимый поворот, градусов
 
 
-def gradient_map(img_bgr):
+def gradient_map(img_bgr, sigma=0.0):
     """Модуль градиента Шарра - карта структуры (рёбра), а не текстуры."""
     import cv2
     if img_bgr is None or img_bgr.size == 0:
@@ -1460,12 +1472,15 @@ def gradient_map(img_bgr):
     g = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     gx = cv2.Scharr(g, cv2.CV_32F, 1, 0)
     gy = cv2.Scharr(g, cv2.CV_32F, 0, 1)
-    return cv2.magnitude(gx, gy)
+    mag = cv2.magnitude(gx, gy)
+    if sigma > 0:
+        mag = cv2.GaussianBlur(mag, (0, 0), sigma)
+    return mag
 
 
-def edge_mask(img_bgr, pct=EDGE_PCT, mask=None):
+def edge_mask(img_bgr, pct=EDGE_PCT, mask=None, sigma=0.0):
     """Сильные рёбра картинки: порог по перцентилю модуля Шарра."""
-    mag = gradient_map(img_bgr)
+    mag = gradient_map(img_bgr, sigma)
     if mag is None:
         return None
     thr = float(np.percentile(mag, pct))
@@ -1473,6 +1488,29 @@ def edge_mask(img_bgr, pct=EDGE_PCT, mask=None):
     if mask is not None:
         e[~mask] = 0
     return e
+
+
+def _fit_upscale(cw, ch, f, total):
+    """Размер апскейла кропа с СОХРАНЕНИЕМ пропорций.
+
+    Ширину и высоту нельзя считать по отдельности: округление каждой до
+    своего кратного растягивает кроп (232x601 -> 640x1648 = +0.6 % по X), и
+    это растяжение потом тянется в выравнивание (ECC был вынужден искать
+    масштаб). Перебираем ширину (кратно 16 - сетка модели) и берём высоту
+    из неё, тогда масштаб один на обе оси.
+    """
+    best = None
+    base = max(16, int(round(cw * f / 16.0)) * 16)
+    for tw in range(base - 48, base + 49, 16):
+        if tw < 16:
+            continue
+        th = max(16, int(round(tw * ch / float(cw) / 16.0)) * 16)
+        sx = tw / float(cw)
+        sy = th / float(ch)
+        key = (abs(sx / sy - 1.0), abs(tw * th - total))
+        if best is None or key < best[0]:
+            best = (key, tw, th)
+    return best[1], best[2]
 
 
 def seam_region(h, w, fig_box=None, touch=None, feather=24, pad=9):
@@ -1497,7 +1535,8 @@ def seam_region(h, w, fig_box=None, touch=None, feather=24, pad=9):
     return reg
 
 
-def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT):
+def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT,
+             sigma=METRIC_SIGMA):
     """Доля СИЛЬНЫХ рёбер кропа, нашедших партнёра в патче.
 
     Партнёром считается сильное ребро патча в пределах radius px: рёбра
@@ -1505,8 +1544,8 @@ def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT):
     с рёбрами кропа.
     """
     import cv2
-    ec = edge_mask(crop_bgr, pct, None)
-    ep = edge_mask(patch_bgr, pct, None)
+    ec = edge_mask(crop_bgr, pct, None, sigma)
+    ep = edge_mask(patch_bgr, pct, None, sigma)
     if ec is None or ep is None:
         return None
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
@@ -1550,7 +1589,7 @@ def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
     return np.asarray(M, dtype=np.float32), float(cc)
 
 
-def warp_affine(patch_bgr, crop_bgr, M):
+def warp_affine(patch_bgr, crop_bgr, M, fill=True):
     """Применяет матрицу 2x3 в конвенции warp: out(p) = patch(M p)."""
     import cv2
     h, w = crop_bgr.shape[:2]
@@ -1562,11 +1601,49 @@ def warp_affine(patch_bgr, crop_bgr, M):
     ys = np.arange(h) * A[1, 1] + A[1, 2]
     bad_x = (xs < 0) | (xs > w - 1)
     bad_y = (ys < 0) | (ys > h - 1)
-    if bad_x.any():
-        out[:, bad_x] = crop_bgr[:, bad_x]
-    if bad_y.any():
-        out[bad_y, :] = crop_bgr[bad_y, :]
+    if fill:
+        # Выпавшие за кадр пиксели заливаем пикселями исходного кропа.
+        # Для ОЦЕНКИ выравнивания заливку выключают (fill=False): она
+        # подставляет в патч пиксели СЦЕНЫ и завышает метрику (0.81 -> 0.84)
+        # и сбивает оценку масштаба.
+        if bad_x.any():
+            out[:, bad_x] = crop_bgr[:, bad_x]
+        if bad_y.any():
+            out[bad_y, :] = crop_bgr[bad_y, :]
     return out
+
+
+def _align_search(crop_bgr, patch_bgr, region, dx0, dy0, sc0):
+    """Максимизация метрики по (сдвиг, масштаб): координатный спуск.
+
+    Шаг делится пополам три раза - этого хватает, чтобы дойти от оценки ECC
+    до точного выравнивания (оценка ECC расходилась с истиной на ~1.8 px).
+    """
+    h, w = crop_bgr.shape[:2]
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+
+    def score(dx, dy, sc):
+        T = np.array([[sc, 0.0, cx - sc * cx + dx],
+                      [0.0, sc, cy - sc * cy + dy]], dtype=np.float32)
+        warped = warp_affine(patch_bgr, crop_bgr, T, fill=False)
+        m = hit_rate(crop_bgr, warped, region)
+        return (warped, float(m)) if m is not None else (None, -1.0)
+
+    best_w, best_m = score(dx0, dy0, sc0)
+    params = [dx0, dy0, sc0]
+    steps = [ALIGN_STEP, ALIGN_STEP, ALIGN_SCALE_STEP]
+    for _ in range(3):
+        for i in range(3):
+            for sgn in (-1, 1):
+                trial = list(params)
+                trial[i] += sgn * steps[i]
+                if trial[2] <= 0.0:
+                    continue
+                wimg, m = score(trial[0], trial[1], trial[2])
+                if m > best_m:
+                    best_m, best_w, params = m, wimg, trial
+        steps = [s / 2.0 for s in steps]
+    return best_w, best_m, tuple(params)
 
 
 def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
@@ -1599,33 +1676,37 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
         info["metric"] = round(float(m_raw), 4)
         info["applied"] = "as-is"
         return patch_bgr, info
+    # Выравнивание: сдвиг + масштаб. Оценку ECC дорабатываем локальным
+    # поиском ПО МЕТРИКЕ: ECC по картам модуля градиента (без знака) на
+    # периодичной текстуре давал ложный сдвиг (-2.8 px вместо -1 px), и
+    # warping по такой оценке УХУДШАЛ метрику (0.88 -> 0.70).
     M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
     info["cc"] = round(float(cc), 4) if cc is not None else None
-    best_patch = patch_bgr
-    best_metric = float(m_raw)
+    hh, ww = crop_bgr.shape[:2]
+    dx0 = dy0 = 0.0
+    sc0 = 1.0
     if M is not None:
-        warped = warp_affine(patch_bgr, crop_bgr, M)
-        m_new = hit_rate(crop_bgr, warped, region)
         a = np.asarray(M)[:2, :2]
         det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
-        info["sx"] = round(float(np.sqrt(abs(det))), 5) if det != 0.0 else 1.0
-        info["sy"] = info["sx"]
-        info["dx"] = round(float(M[0, 2]), 2)
-        info["dy"] = round(float(M[1, 2]), 2)
-        if m_new is not None:
-            info["metric_aligned"] = round(float(m_new), 4)
-            if m_new > best_metric:
-                best_metric = float(m_new)
-                best_patch = warped
-                info["applied"] = "ecc"
-        if best_metric >= HIT_OK and best_metric >= m_raw + 0.02:
-            info["ok"] = True
-            info["metric"] = round(best_metric, 4)
-            return best_patch, info
-    else:
-        info["reason"] = "ECC не сошёлся"
+        sc0 = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
+        # та же трансформация, но масштаб вокруг центра кропа + сдвиг
+        cx, cy = (ww - 1) / 2.0, (hh - 1) / 2.0
+        dx0 = float(M[0, 0] * cx + M[0, 1] * cy + M[0, 2]) - sc0 * cx
+        dy0 = float(M[1, 0] * cx + M[1, 1] * cy + M[1, 2]) - sc0 * cy
+    best_patch, best_metric, params = _align_search(crop_bgr, patch_bgr, region,
+                                                     dx0, dy0, sc0)
+    info["dx"] = round(float(params[0]), 2)
+    info["dy"] = round(float(params[1]), 2)
+    info["sx"] = round(float(params[2]), 5)
+    info["sy"] = info["sx"]
+    info["metric_aligned"] = round(float(best_metric), 4)
+    info["applied"] = "shift+scale"
+    if best_metric >= HIT_OK:
+        info["ok"] = True
+        info["metric"] = round(float(best_metric), 4)
+        return best_patch, info
     info["ok"] = False
-    info["metric"] = round(best_metric, 4)
+    info["metric"] = round(float(best_metric), 4)
     info["need_redraw"] = True
     return best_patch, info
 
