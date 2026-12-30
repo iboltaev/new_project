@@ -1509,11 +1509,7 @@ ALIGN_SCALE_STEP = 0.01 # шаг координатного спуска по м
 HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
 ECC_ITERS = 500         # итераций ECC
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
-ECC_MAX_ROT_DEG = 2.0       # допустимый поворот, градусов
-# 30.12: было 0.5 - и оценка отбрасывалась целиком, патч вклеивался
-# как есть (idle_floor_pair, девушка справа: кроп поехал на 13 px).
-# По всем 34 девушкам поворот больше 0.5 градуса только у этой одной,
-# больше 2 градусов - ни у кого.
+# Допуска на поворот нет (30.12): поворот из оценки ECC применяется как есть.
 
 
 def gradient_map(img_bgr, sigma=0.0):
@@ -1612,7 +1608,7 @@ def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT,
 
 
 def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
-            max_scale_dev=ECC_MAX_SCALE_DEV, max_rot=ECC_MAX_ROT_DEG):
+            max_scale_dev=ECC_MAX_SCALE_DEV):
     """Оценка подобия (масштаб + сдвиг) по картам градиента, БЕЗ точек."""
     import cv2
     if crop_bgr is None or patch_bgr is None:
@@ -1636,7 +1632,10 @@ def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
     det = float(a[0, 0] * a[1, 1] - a[0, 1] * a[1, 0])
     sc = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
     rot = float(np.degrees(np.arctan2(a[1, 0], a[0, 0])))
-    if abs(sc - 1.0) > max_scale_dev or abs(rot) > max_rot:
+    # Допуска на поворот НЕТ: оценка ECC применяется всегда (пользователь:
+    # кроп вклеиваем всегда, даже если оценка не очень удачная). Ограничен
+    # только масштаб (проверка выше) - поворот в оценку попадает как есть.
+    if abs(sc - 1.0) > max_scale_dev:
         return None, float(cc)
     return np.asarray(M, dtype=np.float32), float(cc)
 
@@ -1731,6 +1730,7 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
     sc = float(np.sqrt(abs(det))) if det != 0.0 else 1.0
     info["sx"] = round(sc, 5)
     info["sy"] = round(sc, 5)
+    info["rot"] = round(float(np.degrees(np.arctan2(a[1, 0], a[0, 0]))), 3)
     info["dx"] = round(float(M[0, 2]), 2)
     info["dy"] = round(float(M[1, 2]), 2)
     info["applied"] = "ecc"
