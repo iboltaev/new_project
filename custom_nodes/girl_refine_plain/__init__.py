@@ -608,6 +608,21 @@ def figure_mask(h, w, fig_box, erode=9):
     return mask
 
 
+def expansion_ring(h, w, fig_box):
+    """ТОЛЬКО пиксели, которыми кроп расширялся (кроп минус bbox фигуры).
+
+    В ECC идёт именно этот край кропа. Фигуру Qwen перерисует - её рёбра
+    в выравнивании только мешают: сравнивать надо то, что стыкуется с
+    патчем по шву.
+    """
+    m = np.ones((h, w), dtype=bool)
+    if fig_box is None:
+        return m
+    x1, y1, x2, y2 = [int(round(v)) for v in fig_box]
+    m[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = False
+    return m
+
+
 def band_mask(h, w, band=None):
     """Кольцо у краёв кропа - там патч встречается со сценой (там шов)."""
     if band is None:
@@ -1494,7 +1509,11 @@ ALIGN_SCALE_STEP = 0.01 # шаг координатного спуска по м
 HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
 ECC_ITERS = 500         # итераций ECC
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
-ECC_MAX_ROT_DEG = 0.5       # допустимый поворот, градусов
+ECC_MAX_ROT_DEG = 2.0       # допустимый поворот, градусов
+# 30.12: было 0.5 - и оценка отбрасывалась целиком, патч вклеивался
+# как есть (idle_floor_pair, девушка справа: кроп поехал на 13 px).
+# По всем 34 девушкам поворот больше 0.5 градуса только у этой одной,
+# больше 2 градусов - ни у кого.
 
 
 def gradient_map(img_bgr, sigma=0.0):
@@ -1700,8 +1719,9 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
     if crop_bgr.shape != patch_bgr.shape:
         info["reason"] = "разные размеры"
         return patch_bgr, info
-    figm = figure_mask(h, w, fig_box) if fig_box is not None else None
+    figm = expansion_ring(h, w, fig_box) if fig_box is not None else None
     M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
+    info["ecc_mask_px"] = int(figm.sum()) if figm is not None else int(h * w)
     info["cc"] = round(float(cc), 4) if cc is not None else None
     if M is None:
         info["reason"] = "ECC не сошёлся - вклеиваем как есть"
