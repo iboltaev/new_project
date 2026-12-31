@@ -825,6 +825,57 @@ def _np_bgr(t):
     return (arr * 255.0).clip(0, 255).astype(np.uint8)[:, :, ::-1].copy()
 
 
+def _order_by_depth(girls):
+    """Порядок обработки девушек: от ДАЛЬНЕЙ к БЛИЖНЕЙ.
+
+    Глубину даёт 3D-движок: в манифесте Godot у каждой девушки есть поле
+    dist - расстояние до камеры. Чем больше dist, тем дальше девушка, и тем
+    раньше её надо обработать: её кроп вырезается из кадра, где ещё нет
+    ближних девушек, а вклеивается она первой - и ближняя ложится поверх.
+
+    Если глубины нет ни у кого - порядок манифеста не трогаем.
+    """
+    n = len(girls)
+    idx = list(range(n))
+    dists = []
+    for g in girls:
+        d = g.get("dist") if isinstance(g, dict) else None
+        try:
+            d = float(d)
+        except (TypeError, ValueError):
+            d = None
+        dists.append(d)
+    if all(d is None for d in dists):
+        print("[GirlRefine] в манифесте нет глубины (dist) - порядок не меняем",
+              flush=True)
+        return idx
+    # девушки без dist считаем ближними (обрабатываются последними)
+    order = sorted(idx, key=lambda i: (-(dists[i] if dists[i] is not None else -1e18)))
+    print("[GirlRefine] порядок по глубине: %s" % (
+        ", ".join("g%d(dist=%s)" % (i + 1, dists[i]) for i in order)), flush=True)
+    return order
+
+
+def _vram_total_gb():
+    """Объём VRAM видеокарты в ГБ (None, если не удалось определить)."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+    except Exception:
+        pass
+    return None
+
+
+def _reload_text_encoders(clip):
+    """Загрузить текстовый энкодер обратно в VRAM."""
+    try:
+        import comfy.model_management as mm
+        mm.load_models([clip])
+        print("[GirlRefine] текстовый энкодер загружен обратно", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("[GirlRefine] не удалось загрузить энкодер:", exc, flush=True)
+
 def _unload_text_encoders():
     """Выгрузить из VRAM только текстовый энкодер.
 
@@ -1045,18 +1096,36 @@ class GirlRefinePlain:
         # Детектируем по кропу вокруг 3D-бокса каждой девушки: полнокадровая
         # детекция ненадёжна (фигура мелкая, после letterbox человек ~150 px и
         # YOLO его не узнаёт - score 0.01). В кропе уверенность 0.85-0.95.
-        bgr = (scene[0, :, :, :3].detach().cpu().numpy() * 255.0) \
-            .clip(0, 255).astype(np.uint8)[:, :, ::-1].copy()
-
+        #
+        # ПОРЯДОК ПО ГЛУБИНЕ (31.12): девушки обрабатываются от дальней к
+        # ближней (глубину даёт 3D-движок: поле dist в манифесте). Кроп каждой
+        # вырезается из ТЕКУЩЕГО кадра, где уже вклеены дальние девушки, и
+        # вклейка идёт поверх них - поэтому перекрытия ложатся как в жизни.
 
         out = scene.clone()
         refined = 0
-        prepared = []
-        for gi, girl in enumerate(girls):
+        order = _order_by_depth(girls)
+        vram_gb = _vram_total_gb()
+        keep_clip = vram_gb is None or vram_gb >= CLIP_KEEP_VRAM_GB
+        clip_loaded = True
+        print("[GirlRefine] порядок (дальние -> ближние): %s" % (
+            ", ".join("g%d(dist=%s)" % (i + 1, girls[i].get("dist"))
+                      for i in order)), flush=True)
+        print("[GirlRefine] VRAM %s ГБ: текстовый энкодер %s" % (
+            ("%.0f" % vram_gb) if vram_gb else "?",
+            "остаётся в VRAM" if keep_clip else "выгружается между девушками"),
+            flush=True)
+
+        for depth_pos, gi in enumerate(order):
+            girl = girls[gi]
             anchor_src = girl.get("anchor", None)
             if not anchor_src:
                 continue
             anchor = (float(anchor_src[0]) * scale, float(anchor_src[1]) * scale)
+
+            # Кадр для детекции - ТЕКУЩИЙ (уже с вклеенными дальними).
+            bgr = (out[0, :, :, :3].detach().cpu().numpy() * 255.0) \
+                .clip(0, 255).astype(np.uint8)[:, :, ::-1].copy()
 
             # 3D-бокс девушки (в манифесте это [x, y, w, h]) -> угловой.
             bbox_src = girl.get("bbox", None)
@@ -1117,7 +1186,7 @@ class GirlRefinePlain:
                         if nx1 < 0:
                             nx1 = 0.0
                     box = (nx1, box[1], nx2, box[3])
-            # Запас вокруг фигуры - В ПИКСЕЛЯХ (29.12): доля от размера кропа
+            # Запас вокруг фигуры - в ПИКСЕЛЯХ (29.12): доля от размера кропа
             # давала у высоких фигур +32 px пустоты сверху и снизу.
             x1 = max(0.0, box[0] - crop_margin)
             y1 = max(0.0, box[1] - crop_margin)
@@ -1133,10 +1202,11 @@ class GirlRefinePlain:
                      int(y1) + ch >= h, int(x1) <= 0)
 
             # Кроп -> апскейл -> VAE -> кодирование.
-            # ФАЗА 1: кодируем ВСЕХ девушек, чтобы текстовый энкодер
-            # загрузился в VRAM один раз, а не по разу на девушку.
+            # Кроп берём из ТЕКУЩЕГО кадра: в нём уже есть вклеенные дальние
+            # девушки, и Qwen перерисовывает ближнюю поверх них, а не поверх
+            # исходной 3D-сцены.
             _t = time.time()
-            crop = scene[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
+            crop = out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
             _save_debug("src_g%d" % (gi + 1), crop, tag)
             total = int(refine_megapixels * 1024 * 1024)
             f = math.sqrt(total / float(cw * ch))
@@ -1146,7 +1216,13 @@ class GirlRefinePlain:
             big = big.movedim(1, -1)
             _T["crop"] += time.time() - _t
 
-
+            # Текстовый энкодер: на 48 ГБ он остаётся в VRAM (UNET 16 ГБ +
+            # энкодер 6 ГБ + активации помещаются), поэтому кодируем каждую
+            # девушку подряд без перезагрузки. На маленьких картах VRAM
+            # энкодер выгружается перед сэмплом и грузится обратно.
+            if not clip_loaded:
+                _reload_text_encoders(clip)
+                clip_loaded = True
             _t = time.time()
             cond_out = TextEncodeQwenImageEditPlus.execute(
                 clip, girl_prompt(girl, prompt), vae, big, None, None)
@@ -1170,37 +1246,19 @@ class GirlRefinePlain:
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
             _T["vae_enc"] += time.time() - _t
 
-            prepared.append({
-                "gi": gi, "source": source, "cond": conditioning,
-                "neg": neg_cond,
-                "latent": latent, "box": (x1, y1, cw, ch),
-                "touch": touch, "fig_box": fig_box, "crop": crop,
-            })
+            if not keep_clip:
+                # Освобождаем VRAM под сэмплер (маленькая карта).
+                _unload_text_encoders()
+                clip_loaded = False
 
-        # ФАЗА 2: текстовый энкодер больше не нужен - выгружаем его, чтобы
-        # генератор (16 ГБ) сел в VRAM целиком и шёл без перекачки блоков.
-        if prepared:
-            _unload_text_encoders()
-
-        for task in prepared:
-            gi = task["gi"]
-            conditioning = task["cond"]
-            latent = task["latent"]
-            x1, y1, cw, ch = task["box"]
-            source = task["source"]
-            # Дубль первой попытки удалён (28.12): sample с шумом
-            # prepare_noise(latent, seed + gi) давал ровно тот же результат,
-            # что и attempt=0 в цикле ниже (тот же сид -> тот же шум), а его
-            # вывод нигде не использовался. Это был лишний полный форвард
-            # генератора на каждый кроп.
             # --- НОВАЯ СХЕМА (24.12): метрика -> ECC -> перегенерация кропа ---
             # Кроп перерисовывается с новым seed, пока метрика шва не пройдёт:
             # иначе вклеивается патч, который Qwen "увёл", и на границе кропа
             # получается ступенька ("фон едет").
-            crop_np = _np_bgr(task["crop"])
+            crop_np = _np_bgr(crop)
             fb = None
-            if task.get("fig_box") is not None:
-                bx1, by1, bx2, by2 = task["fig_box"]
+            if fig_box is not None:
+                bx1, by1, bx2, by2 = fig_box
                 fb = (bx1 - x1, by1 - y1, bx2 - x1, by2 - y1)
             attempts = max(1, int(refine_attempts))
             best_patch = None
@@ -1213,7 +1271,7 @@ class GirlRefinePlain:
                 noise_a = comfy.sample.prepare_noise(latent, seed_a)
                 samples = comfy.sample.sample(
                     model, noise_a, steps, cfg, sampler_name, scheduler,
-                    conditioning, task.get("neg") or conditioning, latent_image=latent,
+                    conditioning, neg_cond or conditioning, latent_image=latent,
                     denoise=1.0, disable_noise=False, seed=seed_a,
                     callback=None, disable_pbar=True,
                 )
@@ -1236,14 +1294,15 @@ class GirlRefinePlain:
                     cand = patch_np
                 else:
                     _t = time.time()
-                    cand, info = decide_patch(crop_np, patch_np, fb,
-                                              task["touch"], verbose)
+                    cand, info = decide_patch(crop_np, patch_np, fb, touch, verbose)
                     _T["metric"] += time.time() - _t
 
                 info["attempt"] = attempt
                 info["seed"] = seed_a
                 info["crop"] = [int(cw), int(ch)]
                 info["fig_box"] = None if fb is None else [int(v) for v in fb]
+                info["dist"] = girl.get("dist")
+                info["depth_pos"] = depth_pos
                 _align_log(tag, gi, info)   # каждая попытка в лог
                 # Метрика выключена (29.12) - кандидаты не сравниваем,
                 # вклеивается единственная попытка.
@@ -1264,16 +1323,10 @@ class GirlRefinePlain:
                                           if best_metric >= 0 else None)
             best_info["summary"] = True
             _align_log(tag, gi, best_info)
-            # Вклеиваем ТОЛЬКО если выравнивание сошлось (ok=True).
-            # 27.12: в cage_both вклеивался патч с метрикой 0.03-0.11 - это
-            # был отрефайненный постер, наклеенный на стену. Лучше оставить
-            # девушку 3D, чем вклеить мусор.
-            _t = time.time()
             # Вклеиваем ЛУЧШИЙ патч (29.12, решение пользователя): невклеенная
             # девушка (сцена: купальник, перекошенное лицо) хуже патча, а 20 с
-            # GPU на попытки уходят впустую. Исключение - патч не из этой сцены
-            # (метрика < HIT_MIN, напр. отрефайненный постер на стене в cage_both).
-            # Метрика выключена (29.12): вклеиваем патч всегда.
+            # GPU на попытки уходят впустую. Метрика выключена (29.12):
+            # вклеиваем патч всегда.
             _can_paste = best_patch is not None
             if _can_paste:
                 patch = torch.from_numpy(
@@ -1282,7 +1335,7 @@ class GirlRefinePlain:
                 _save_debug("out_g%d_used" % (gi + 1), patch, tag)
 
                 m = _feather_mask(cw, ch, feather, out.device, out.dtype,
-                                  touch=task["touch"])[None, :, :, None]
+                                  touch=touch)[None, :, :, None]
                 region = out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :]
                 out[:, int(y1):int(y1) + ch, int(x1):int(x1) + cw, :] = \
                     region * (1 - m) + patch * m
@@ -1293,16 +1346,10 @@ class GirlRefinePlain:
                           "(ниже порога %s, но это лучший результат)"
                           % (gi + 1, best_info.get("metric"), HIT_OK), flush=True)
 
-            elif best_patch is not None:
-                # Патч не из этой сцены (метрика < HIT_MIN) - не вклеиваем, иначе
-                # в cage_both на стену попадал отрефайненный постер.
-                if verbose:
-                    print("[GirlRefine] девушка %d: НЕ вклеена (патч не из этой "
-                          "сцены, метрика %s)" % (gi + 1, best_info.get("metric")),
-                          flush=True)
-            if verbose:
-                print(f"[GirlRefine] девушка {gi + 1}: источник={source} "
-                      f"crop=({int(x1)},{int(y1)},{cw}x{ch})")
+        # Текстовый энкодер на 48 ГБ не выгружаем: он уже в памяти, а
+        # выгрузка-загрузка между девушками стоит по 10-20 с каждая.
+        if keep_clip and clip_loaded:
+            _unload_text_encoders()
 
         # Итог по времени: где ушли секунды кадра.
         print(
@@ -1516,6 +1563,9 @@ ECC_ITERS = 150         # итераций ECC (было 500: на 34 кропа
 SIFT_RATIO = 0.75        # порог Lowe для отбора соответствий SIFT
 SIFT_MIN_INLIERS = 20    # минимум инлайнеров RANSAC, иначе старт не берём
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
+CLIP_KEEP_VRAM_GB = 40     # на 48 ГБ текстовый энкодер не выгружаем между
+                         # девушками (он нужен каждой: кроп следующей
+                         # вырезается уже с вклеенными дальними)
 # Допуска на поворот нет (30.12): поворот из оценки ECC применяется как есть.
 
 

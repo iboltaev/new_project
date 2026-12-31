@@ -3,6 +3,7 @@ name: Build code layer
 # не трогаем, их digest не меняется, и воркеры vast сохраняют кэш 20 ГБ.
 on:
   push:
+    branches: [main]
     paths:
       - 'Dockerfile'
       - 'custom_nodes/**'
