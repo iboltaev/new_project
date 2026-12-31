@@ -33,6 +33,9 @@ import torch
 
 _DETECTORS = {}
 
+# SIFT для начальной гипотезы выравнивания (см. sift_init_matrix)
+_SIFT = None
+
 # Боксы YOLO в координатах картинки: (x1, y1, x2, y2).
 _Box = tuple
 
@@ -1507,7 +1510,11 @@ METRIC_SIGMA = 0.7      # размытие карт градиента в мет
 ALIGN_STEP = 1.0        # шаг координатного спуска по сдвигу, px (делится пополам)
 ALIGN_SCALE_STEP = 0.01 # шаг координатного спуска по масштабу (делится пополам)
 HIT_MIN_EDGES = 120     # меньше рёбер в зоне - метрика не считается
-ECC_ITERS = 500         # итераций ECC
+ECC_ITERS = 150         # итераций ECC (было 500: на 34 кропах шов не меняется,
+                         # время падает в 2.4 раза - ECC сходится за ~120 итераций,
+                         # остальное он просто выматывал впустую)
+SIFT_RATIO = 0.75        # порог Lowe для отбора соответствий SIFT
+SIFT_MIN_INLIERS = 20    # минимум инлайнеров RANSAC, иначе старт не берём
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
 # Допуска на поворот нет (30.12): поворот из оценки ECC применяется как есть.
 
@@ -1607,9 +1614,66 @@ def hit_rate(crop_bgr, patch_bgr, region=None, radius=HIT_RADIUS, pct=EDGE_PCT,
     return float((ec & ed).sum()) / float(total)
 
 
+def sift_init_matrix(crop_bgr, patch_bgr, ratio=SIFT_RATIO,
+                    min_inliers=SIFT_MIN_INLIERS):
+    """Начальная гипотеза для ECC: SIFT + RANSAC по локальным соответствиям.
+
+    ЗАЧЕМ. ECC - глобальная оптимизация: цель это сумма произведений
+    модулей градиента по маске, поэтому одно яркое пятно (неон, постер,
+    бутылки) перетягивает оценку - кроп поворачивается вместе с пятном,
+    а вся остальная площадь кадра на это забивает (в idle_floor_pair неон
+    тянул поворот до -2.57 deg, сдвиг +23.6/+19.2).
+
+    RANSAC устроен иначе: он ищет преобразование, которое поддерживает
+    БОЛЬШИНСТВО точек кадра, и отбрасывает выбросы. Пятно без поддержки
+    в патче (Qwen его не нарисовал) становится выбросом, а не опорой.
+
+    Возвращает матрицу 2x3 (crop -> patch, как у ECC) или None, если
+    соответствий/инлайнеров слишком мало.
+    """
+    import cv2
+    if crop_bgr is None or patch_bgr is None:
+        return None, 0
+    if crop_bgr.shape != patch_bgr.shape:
+        return None, 0
+    global _SIFT
+    try:
+        if _SIFT is None:
+            _SIFT = cv2.SIFT_create(nfeatures=4000)
+    except Exception:
+        return None, 0
+    try:
+        g1 = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY)
+        k1, d1 = _SIFT.detectAndCompute(g1, None)
+        k2, d2 = _SIFT.detectAndCompute(g2, None)
+        if d1 is None or d2 is None or len(k1) < 6 or len(k2) < 6:
+            return None, 0
+        bf = cv2.BFMatcher()
+        pairs = bf.knnMatch(d1, d2, k=2)
+        good = [m for m, n in pairs if m.distance < ratio * n.distance]
+        if len(good) < 6:
+            return None, len(good)
+        src = np.float32([k1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+        dst = np.float32([k2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+        M, inl = cv2.estimateAffinePartial2D(
+            src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0,
+            maxIters=5000, confidence=0.999)
+        ninl = int(inl.sum()) if inl is not None else 0
+        if M is None or ninl < min_inliers:
+            return None, ninl
+        return np.asarray(M, dtype=np.float32), ninl
+    except Exception:
+        return None, 0
+
+
 def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
-            max_scale_dev=ECC_MAX_SCALE_DEV):
-    """Оценка подобия (масштаб + сдвиг) по картам градиента, БЕЗ точек."""
+            max_scale_dev=ECC_MAX_SCALE_DEV, init=None):
+    """Оценка подобия (масштаб + сдвиг) по картам градиента, БЕЗ точек.
+
+    init - начальная матрица 2x3 (например из SIFT+RANSAC). None - старт
+    с единичной матрицы.
+    """
     import cv2
     if crop_bgr is None or patch_bgr is None:
         return None, -1.0
@@ -1621,7 +1685,8 @@ def fit_ecc(crop_bgr, patch_bgr, mask=None, iters=ECC_ITERS,
     m8 = None
     if mask is not None:
         m8 = (mask.astype(np.uint8) * 255)
-    M = np.eye(2, 3, dtype=np.float32)
+    M = (np.eye(2, 3, dtype=np.float32) if init is None
+         else np.ascontiguousarray(np.asarray(init, dtype=np.float32)))
     try:
         cc, M = cv2.findTransformECC(
             t, i, M, cv2.MOTION_AFFINE,
@@ -1709,6 +1774,10 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
     Решение принимает только ECC: сдвиг + масштаб, патч вклеивается всегда.
     Метрика (hit_rate) больше не считается: она надувалась увеличением
     масштаба и рушила выравнивание (уход на 5 px и scale 1.7 %).
+
+    Начальная гипотеза для ECC берётся из SIFT+RANSAC: глобальная
+    оптимизация ECC цепляется за одно яркое пятно (неон), а RANSAC ищет
+    преобразование, которое поддерживает большинство точек кадра.
     """
     info = {"ok": True, "applied": "as-is"}
     if crop_bgr is None or patch_bgr is None:
@@ -1719,7 +1788,16 @@ def decide_patch(crop_bgr, patch_bgr, fig_box=None, touch=None, verbose=False):
         info["reason"] = "разные размеры"
         return patch_bgr, info
     figm = expansion_ring(h, w, fig_box) if fig_box is not None else None
-    M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
+    # Начальная гипотеза: SIFT+RANSAC (большинство точек кадра, а не одно
+    # яркое пятно). Если соответствий мало - ECC стартует с нуля, как раньше.
+    Ms, ninl = sift_init_matrix(crop_bgr, patch_bgr)
+    info["sift_inl"] = int(ninl)
+    M, cc = fit_ecc(crop_bgr, patch_bgr, figm, init=Ms)
+    # Страховка: SIFT-старт увёл ECC за пределы допуска по масштабу -
+    # пробуем ещё раз с нуля (как раньше), чтобы не вклеивать как есть.
+    if M is None and Ms is not None:
+        M, cc = fit_ecc(crop_bgr, patch_bgr, figm)
+        info["sift_fallback"] = True
     info["ecc_mask_px"] = int(figm.sum()) if figm is not None else int(h * w)
     info["cc"] = round(float(cc), 4) if cc is not None else None
     if M is None:
