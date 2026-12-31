@@ -867,6 +867,18 @@ def _vram_total_gb():
     return None
 
 
+def _free_vram_gb():
+    """Свободная VRAM в ГБ (None, если не удалось определить)."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free, _total = torch.cuda.mem_get_info()
+            return free / (1024.0 ** 3)
+    except Exception:
+        pass
+    return None
+
+
 def _reload_text_encoders(clip):
     """Загрузить текстовый энкодер обратно в VRAM."""
     try:
@@ -1246,8 +1258,17 @@ class GirlRefinePlain:
             latent = comfy.sample.fix_empty_latent_channels(model, latent)
             _T["vae_enc"] += time.time() - _t
 
-            if not keep_clip:
-                # Освобождаем VRAM под сэмплер (маленькая карта).
+            if keep_clip and clip_loaded:
+                # На 48 ГБ энкодер остаётся в VRAM, но если под сэмплер
+                # не хватает места (активации) - выгружаем, грузим обратно.
+                free_gb = _free_vram_gb()
+                if free_gb is not None and free_gb < CLIP_SAMPLE_HEADROOM_GB:
+                    msg = 'свободно ' + '%.1f' % free_gb + ' ГБ - выгружаем энкодер'
+                    print('[GirlRefine] ' + msg, flush=True)
+                    _unload_text_encoders()
+                    clip_loaded = False
+            elif not keep_clip:
+                # Маленькая карта: освобождаем VRAM под сэмплер.
                 _unload_text_encoders()
                 clip_loaded = False
 
@@ -1327,6 +1348,7 @@ class GirlRefinePlain:
             # девушка (сцена: купальник, перекошенное лицо) хуже патча, а 20 с
             # GPU на попытки уходят впустую. Метрика выключена (29.12):
             # вклеиваем патч всегда.
+            _t = time.time()
             _can_paste = best_patch is not None
             if _can_paste:
                 patch = torch.from_numpy(
@@ -1563,6 +1585,8 @@ ECC_ITERS = 150         # итераций ECC (было 500: на 34 кропа
 SIFT_RATIO = 0.75        # порог Lowe для отбора соответствий SIFT
 SIFT_MIN_INLIERS = 20    # минимум инлайнеров RANSAC, иначе старт не берём
 ECC_MAX_SCALE_DEV = 0.05   # допустимое отклонение масштаба (+-5 %)
+CLIP_SAMPLE_HEADROOM_GB = 14   # сколько свободной VRAM нужно сэмплеру;
+                         # меньше - энкодер выгружаем на время сэмпла
 CLIP_KEEP_VRAM_GB = 40     # на 48 ГБ текстовый энкодер не выгружаем между
                          # девушками (он нужен каждой: кроп следующей
                          # вырезается уже с вклеенными дальними)
