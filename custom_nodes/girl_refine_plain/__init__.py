@@ -1578,12 +1578,23 @@ OVERLAP_MIN_FRACTION = 0.12
 HIDDEN_MAX_BOTTOM_GAP = 0.25
 
 HIDDEN_STRIP = (
+    # Ноги и обувь - УСЛОВНО: если их видно, они остаются как есть; если не
+    # видно, их не требуется. Так девушка никогда не остаётся босиком и при
+    # этом Qwen не дорисовывает то, чего в кропе нет.
     ("Her arms, her hands and her legs stay exactly where they are in the input "
      "image, in the same position and the same angle, and her body keeps the "
-     "same pose.", ""),
+     "same pose.",
+     "Her arms and her hands stay exactly where they are in the input image, in "
+     "the same position and the same angle. If her legs are visible in this "
+     "crop, they stay exactly where they are in the input image too, and her "
+     "body keeps the same pose."),
     ("The black leather boots on her feet must stay exactly as they are, "
-     "unchanged - do not remove the footwear.", ""),
-    ("Her black leather boots stay on her feet, on both feet.", ""),
+     "unchanged - do not remove the footwear.",
+     "If her feet are visible in this crop, the black leather boots on them must "
+     "stay exactly as they are, unchanged - do not remove the footwear."),
+    ("Her black leather boots stay on her feet, on both feet.",
+     "If her feet are visible in this crop, the black leather boots stay on her "
+     "feet."),
     ("The body is fully nude, wearing no bra and no underwear.",
      "The visible part of her is fully nude, wearing no bra and no underwear."),
     ("Accurate anatomy, natural pose, two hands, two legs, five fingers on each "
