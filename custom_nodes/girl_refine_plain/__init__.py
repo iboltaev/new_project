@@ -1233,14 +1233,13 @@ class GirlRefinePlain:
             # Обычный промпт ("Redraw only the woman") её вычистит, и вклейка
             # затрёт её в кадре (01.01.27). Если вторая фигура есть - включаем
             # отдельный промпт; если её нет - промпт остаётся РОВно как был.
-            overlap, other_in_front, frac = _overlap_relation(
+            variant, other_in_front, frac = _overlap_relation(
                 girls, gi, scale, (x1, y1, x2, y2), dets, det_box)
-            strong = frac >= OVERLAP_MIN_FRACTION
-            if overlap and verbose:
+            if variant != "none" and verbose:
                 print("[GirlRefine] g%d: в кропе вторая фигура (%.0f%% её бокса) - %s" % (
                     gi + 1, frac * 100.0,
-                    ("видна достаточно: 'не трогать её'" if strong
-                     else "только краешек: 'всё остальное как есть'")), flush=True)
+                    ("видна достаточно: 'не трогать её'" if variant == "strong"
+                     else "только кусок: 'всё остальное как есть'")), flush=True)
 
             # Грани кропа, лежащие на границе кадра: растушёвки там нет.
             touch = (int(y1) <= 0, int(x1) + cw >= w,
@@ -1270,8 +1269,7 @@ class GirlRefinePlain:
                 clip_loaded = True
             _t = time.time()
             cond_out = TextEncodeQwenImageEditPlus.execute(
-                clip, girl_prompt(girl, prompt, overlap, other_in_front,
-                                  strong, hidden),
+                clip, girl_prompt(girl, prompt, variant, other_in_front, hidden),
                 vae, big, None, None)
             conditioning = _unwrap(cond_out)
             _T["clip"] += time.time() - _t
@@ -1562,6 +1560,11 @@ ACTIVITY = {
 # что она в кропе РЕАЛЬНО видна (иначе промпт не трогаем).
 OVERLAP_MIN_FRACTION = 0.12
 
+# Какая доля роста второй фигуры должна быть видна, чтобы её можно было
+# НАЗВАТЬ в промпте (foreground/background). Если видно меньше - это кусок
+# (рука, нога), называть нельзя: Qwen нарисует её целиком.
+OVERLAP_MIN_VISIBLE_RATIO = 0.35
+
 # --- ФИГУРА НАКРЫТА ПРЕДМЕТОМ (стойка, диван, клетка) -----------------------
 #
 # YOLO видит только ВИДИМУЮ часть девушки (низ закрыт стойкой), а базовый
@@ -1699,13 +1702,19 @@ def _others_in_crop(dets, chosen, crop):
 
 
 def _overlap_relation(girls, gi, scale, crop, dets, chosen):
-    """Есть ли в кропе другая фигура и кто из них перед отдаваемой.
+    """Какой вариант промпта нужен девушке gi.
 
-    Возвращает (найдена_ли, other_in_front). Своих девушек узнаём по 3D-боксам
-    манифеста (полнее, чем детекция: YOLO мог их не найти) и - если бокс не
-    пересёкся с кропом, а детекция попала - по самой детекции. Посторонние
-    (посетители) - только по детекциям, их глубина неизвестна
-    (other_in_front=None).
+    Возвращает (variant, other_in_front, frac):
+      variant "none"   - второй фигуры в кропе нет: промпт прежний;
+      variant "soft"   - в кропе есть ЧАСТЬ второй фигуры (или она может там
+                        быть, но не опознана): людей НЕ называем, говорим
+                        "всё остальное остаётся как есть" - иначе Qwen нарисует
+                        отсутствующую фигуру целиком;
+      variant "strong" - вторая фигура видна нормально (видно не меньше трети
+                        её роста): называем её (foreground/background) и говорим
+                        её не трогать.
+    Своих девушек узнаём по 3D-боксам манифеста; посторонние (посетители)
+    в расчёт не берутся - иначе девушка на постере посчиталась бы за фигуру.
     """
     try:
         my_dist = float(girls[gi].get("dist"))
@@ -1734,43 +1743,56 @@ def _overlap_relation(girls, gi, scale, crop, dets, chosen):
     # Пересечение 3D-боксов само по себе не считается: кропы могут
     # пересекаться, а силуэта второй девушки в кропе нет - тогда промпт
     # трогать нельзя (Qwen дорисует отсутствующую фигуру).
+    variant = "none"
     frac = 0.0
-    for d in _others_in_crop(dets, chosen, crop):
-        # Чужая фигура = ТОЛЬКО наша девушка из манифеста. Любая другая
-        # детекция (например, женщина на постере) - не считается: иначе
-        # промпт начнёт "сохранять" постер, а Qwen его перерисует.
-        dcx = (d[0] + d[2]) * 0.5
-        dcy = (d[1] + d[3]) * 0.5
-        matched = None
-        for gj, g in enumerate(girls):
-            if gj == gi:
-                continue
-            gb = _girl_box(g)
-            if gb is None:
-                continue
+    for gj, g in enumerate(girls):
+        if gj == gi:
+            continue
+        gb = _girl_box(g)
+        if gb is None:
+            continue
+        # Её 3D-бокс не пересекается с кропом - её тут заведомо нет.
+        if gb[2] <= cx1 or gb[0] >= cx2 or gb[3] <= cy1 or gb[1] >= cy2:
+            continue
+        # Дальше: она МОЖЕТ быть в кропе. Ищем её детекцию.
+        her_det = None
+        her_area = None
+        for d in _others_in_crop(dets, chosen, crop):
+            dcx = (d[0] + d[2]) * 0.5
+            dcy = (d[1] + d[3]) * 0.5
             if (gb[0] - 8.0 <= dcx <= gb[2] + 8.0
                     and gb[1] - 8.0 <= dcy <= gb[3] + 8.0):
-                matched = g
+                her_det = d
                 break
-        if matched is None:
+        if her_det is None:
+            # Детекции нет (YOLO кусок не узнал) - значит в кропе, возможно,
+            # только обрезок. Людей не называем: мягкий вариант.
+            if variant != "strong":
+                variant = "soft"
             continue
-        area = max(1.0, (d[2] - d[0]) * (d[3] - d[1]))
-        ix = min(d[2], cx2) - max(d[0], cx1)
-        iy = min(d[3], cy2) - max(d[1], cy1)
+        area = max(1.0, (her_det[2] - her_det[0]) * (her_det[3] - her_det[1]))
+        ix = min(her_det[2], cx2) - max(her_det[0], cx1)
+        iy = min(her_det[3], cy2) - max(her_det[1], cy1)
         if ix <= 0.0 or iy <= 0.0:
             continue
-        frac = max(frac, (ix * iy) / area)
-        if frac < OVERLAP_MIN_FRACTION:
-            continue
-        found = True
-        try:
-            _relate(float(matched.get("dist")))
-        except (TypeError, ValueError):
-            pass
-    return found, known_front, frac
+        part = (ix * iy) / area
+        frac = max(frac, part)
+        # Видна ли она нормально? Детекция - только видимая часть, 3D-бокс -
+        # вся фигура. Видно меньше трети роста - это кусок, а не фигура.
+        bh3 = gb[3] - gb[1]
+        visible = (her_det[3] - her_det[1]) / bh3 if bh3 > 0 else 0.0
+        if part >= OVERLAP_MIN_FRACTION and visible >= OVERLAP_MIN_VISIBLE_RATIO:
+            variant = "strong"
+            try:
+                _relate(float(g.get("dist")))
+            except (TypeError, ValueError):
+                pass
+        elif variant != "strong":
+            variant = "soft"
+    return variant, known_front, frac
 
 
-def girl_prompt(girl, base, overlap=False, other_in_front=None, strong=True,
+def girl_prompt(girl, base, variant="none", other_in_front=None,
                  hidden=False):
     """Промпт для конкретной девушки: базовый + "работа с залом" + занятие + жест.
 
@@ -1788,8 +1810,12 @@ def girl_prompt(girl, base, overlap=False, other_in_front=None, strong=True,
     # больше не нужно. Ниже - запасной путь для обычных манифестов.
     if hidden:
         base = _hidden_prompt(base)
-    if overlap:
-        base = _overlap_prompt(base, other_in_front, strong)
+    if variant == "strong":
+        base = _overlap_prompt(base, other_in_front, True)
+    elif variant == "soft":
+        # Кусок второй фигуры: людей не называем, говорим "всё остальное
+        # остаётся как есть" - иначе Qwen дорисует отсутствующую фигуру.
+        base = _overlap_prompt(base, None, False)
     activity = ACTIVITY.get(str(girl.get("anim", "")), "")
     extra = str(girl.get("prompt_extra", ""))
     if extra != "":
