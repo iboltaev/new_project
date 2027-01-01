@@ -1172,6 +1172,23 @@ class GirlRefinePlain:
                 continue
             fig_box = box[:4]
 
+            # Видна ли девушка целиком? YOLO видит только ВИДИМУЮ часть, а
+            # 3D-бокс - всю фигуру (включая закрытую стойкой/диваном). Если
+            # видно меньше HIDDEN_MIN_VISIBLE - низ закрыт предметом: базовый
+            # промпт требует ноги и ботфорты, которых в кропе нет, и Qwen
+            # дорисует тело поверх предмета.
+            hidden = False
+            if box3d is not None:
+                bh3 = box3d[3] - box3d[1]
+                if bh3 > 0:
+                    gap = (box3d[3] - box[3]) / bh3
+                    if gap > HIDDEN_MAX_BOTTOM_GAP:
+                        hidden = True
+                        if verbose:
+                            print("[GirlRefine] g%d: низ фигуры закрыт (%.0f%%) - "
+                                  "промпт 'только видимое'" % (
+                                      gi + 1, gap * 100.0), flush=True)
+
             # Расширяем бокс: YOLO обрезает конечности, прижатые к телу
             # (кисти висят вдоль тела и выходят за силуэт). Без запаса кисти
             # остаются за кропом - и refine их не дорисовывает.
@@ -1216,14 +1233,14 @@ class GirlRefinePlain:
             # Обычный промпт ("Redraw only the woman") её вычистит, и вклейка
             # затрёт её в кадре (01.01.27). Если вторая фигура есть - включаем
             # отдельный промпт; если её нет - промпт остаётся РОВно как был.
-            overlap, other_in_front = _overlap_relation(
+            overlap, other_in_front, frac = _overlap_relation(
                 girls, gi, scale, (x1, y1, x2, y2), dets, det_box)
+            strong = frac >= OVERLAP_MIN_FRACTION
             if overlap and verbose:
-                print("[GirlRefine] g%d: в кропе вторая фигура - %s" % (
-                    gi + 1,
-                    ("она спереди" if other_in_front is True
-                     else ("она позади" if other_in_front is False
-                           else "глубина неизвестна"))), flush=True)
+                print("[GirlRefine] g%d: в кропе вторая фигура (%.0f%% её бокса) - %s" % (
+                    gi + 1, frac * 100.0,
+                    ("видна достаточно: 'не трогать её'" if strong
+                     else "только краешек: 'всё остальное как есть'")), flush=True)
 
             # Грани кропа, лежащие на границе кадра: растушёвки там нет.
             touch = (int(y1) <= 0, int(x1) + cw >= w,
@@ -1253,7 +1270,8 @@ class GirlRefinePlain:
                 clip_loaded = True
             _t = time.time()
             cond_out = TextEncodeQwenImageEditPlus.execute(
-                clip, girl_prompt(girl, prompt, overlap, other_in_front),
+                clip, girl_prompt(girl, prompt, overlap, other_in_front,
+                                  strong, hidden),
                 vae, big, None, None)
             conditioning = _unwrap(cond_out)
             _T["clip"] += time.time() - _t
@@ -1540,6 +1558,62 @@ ACTIVITY = {
 # Когда в кропе реально есть вторая фигура, включаем ОТДЕЛЬНУЮ формулировку
 # (кто foreground/background + "вторую не трогать"). Если второй фигуры в
 # кропе нет - промпт остаётся РОВНО тем же, что был (регрессия не ломается).
+# Какая доля бокса чужой фигуры должна попасть в кроп, чтобы считать,
+# что она в кропе РЕАЛЬНО видна (иначе промпт не трогаем).
+OVERLAP_MIN_FRACTION = 0.12
+
+# --- ФИГУРА НАКРЫТА ПРЕДМЕТОМ (стойка, диван, клетка) -----------------------
+#
+# YOLO видит только ВИДИМУЮ часть девушки (низ закрыт стойкой), а базовый
+# промпт требует "the same body ... her legs ... the boots stay on her feet".
+# Ног в кропе нет - значит модель их дорисует, а вклейка накроет собой
+# предмет, за которым девушка стоит (bar_behind_close: девушка за стойкой
+# превратилась в полную фигуру ПЕРЕД стойкой, cc 0.16, вклейка без ECC).
+#
+# Поэтому для частично закрытой фигуры: убираем из промпта упоминания ног и
+# обуви и говорим - рисовать только видимое, не дополнять фигуру.
+# Какая доля низа фигуры может быть закрыта предметом, прежде чем мы
+# признаём её частично закрытой. Меряем по НИЗУ: 3D-бокс - вся фигура
+# (включая закрытую часть), детекция - только видимая.
+HIDDEN_MAX_BOTTOM_GAP = 0.25
+
+HIDDEN_STRIP = (
+    ("Her arms, her hands and her legs stay exactly where they are in the input "
+     "image, in the same position and the same angle, and her body keeps the "
+     "same pose.", ""),
+    ("The black leather boots on her feet must stay exactly as they are, "
+     "unchanged - do not remove the footwear.", ""),
+    ("Her black leather boots stay on her feet, on both feet.", ""),
+    ("The body is fully nude, wearing no bra and no underwear.",
+     "The visible part of her is fully nude, wearing no bra and no underwear."),
+    ("Accurate anatomy, natural pose, two hands, two legs, five fingers on each "
+     "hand.", "Accurate anatomy, natural pose, realistic hands, five fingers on "
+     "each hand."),
+)
+
+HIDDEN_ONLY_VISIBLE = (
+    " Only the part of her that is visible in this crop is in the picture: draw "
+    "exactly that part of her and keep her in the same place in the frame. Do "
+    "not complete her beyond what this crop shows and do not extend the picture "
+    "past the edges of the crop. Everything that stands in front of her stays "
+    "in front of her."
+)
+
+
+def _hidden_prompt(base):
+    """Промпт для фигуры, которая накрыта предметом: рисуем как есть.
+
+    Ноги/обувь, которых в кропе нет, убираем из текста (в нашем пайплайне
+    упоминание части тела = команда её нарисовать). Предмет перед ней
+    остаётся на месте - девушка за ним и должна быть нарисована.
+    """
+    out = base
+    for frag, repl in HIDDEN_STRIP:
+        out = out.replace(frag, repl)
+    return out + HIDDEN_ONLY_VISIBLE
+
+# Вторая фигура видна в кропе НОРМАЛЬНО (её видно достаточно, чтобы
+# называть её словами). Тогда прямо говорим: её не трогать.
 OVERLAP_KEEP_OTHER = (
     " The other woman in this crop is a separate person who is not being edited: "
     "she stays exactly as she is - the same position, the same size, the same "
@@ -1549,37 +1623,50 @@ OVERLAP_KEEP_OTHER = (
 )
 
 OVERLAP_KEEP_OTHER_UNKNOWN = (
-    " Another person is visible in this crop and is not being edited: she stays "
-    "exactly as she is - the same position, the same size, the same pose and the "
-    "same clothes - every visible part of her stays in the same place. Do not "
-    "redraw her, do not remove her and do not merge her with the woman you are "
-    "editing."
+    " The other person in this crop is not being edited: she stays exactly as "
+    "she is - the same position, the same size, the same pose and the same "
+    "clothes - every visible part of her stays in the same place. Do not redraw "
+    "her, do not remove her and do not merge her with the woman you are editing."
+)
+
+# В кропе попал только КРАЕШЕК второй фигуры (меньше OVERLAP_MIN_FRACTION её
+# бокса). Называть её словами нельзя - Qwen может дорисовать её целиком.
+# Поэтому говорим про "всё остальное" без упоминания людей: краешек остаётся.
+OVERLAP_KEEP_REST = (
+    " Everything else in this crop stays exactly as it is: every other element, "
+    "every line, every edge and every overlapping shape stays in the same place "
+    "and is not redrawn, moved or removed."
 )
 
 
-def _overlap_prompt(base, other_in_front):
+def _overlap_prompt(base, other_in_front, strong=True):
     """Промпт для кропа, где в кадре есть вторая фигура.
 
     other_in_front=True  - вторая фигура ПЕРЕД отдаваемой (отдаваемая на заднем
                            плане);
     other_in_front=False - вторая фигура ПОЗАДИ отдаваемой;
     other_in_front=None  - вторая фигура есть, её глубина неизвестна.
+    strong=True          - её видно достаточно, чтобы называть словами;
+    strong=False         - в кропе только краешек: людей не называем, говорим
+                           про "всё остальное" (иначе Qwen дорисует вторую).
     """
     if other_in_front is True:
-        out = base.replace(
-            "Redraw only the woman.",
-            "Redraw only the woman in the background, and keep the woman in the "
-            "foreground exactly as she is.")
-        return out + OVERLAP_KEEP_OTHER
+        head = ("Redraw only the woman in the background, and keep the woman "
+                "in the foreground exactly as she is."
+                if strong else "Redraw only the woman in the background.")
+        out = base.replace("Redraw only the woman.", head)
+        return out + (OVERLAP_KEEP_OTHER if strong else OVERLAP_KEEP_REST)
     if other_in_front is False:
-        out = base.replace(
-            "Redraw only the woman.",
-            "Redraw only the woman in the foreground, and keep the woman in the "
-            "background exactly as she is.")
-        return out + OVERLAP_KEEP_OTHER
-    out = base.replace("Redraw only the woman.",
-                       "Redraw only the woman in this crop.")
-    return out + OVERLAP_KEEP_OTHER_UNKNOWN
+        head = ("Redraw only the woman in the foreground, and keep the woman "
+                "in the background exactly as she is."
+                if strong else "Redraw only the woman in the foreground.")
+        out = base.replace("Redraw only the woman.", head)
+        return out + (OVERLAP_KEEP_OTHER if strong else OVERLAP_KEEP_REST)
+    head = ("Redraw only the woman in this crop, and keep the other person in "
+            "it exactly as she is."
+            if strong else "Redraw only the woman in this crop.")
+    out = base.replace("Redraw only the woman.", head)
+    return out + (OVERLAP_KEEP_OTHER_UNKNOWN if strong else OVERLAP_KEEP_REST)
 
 
 def _others_in_crop(dets, chosen, crop):
@@ -1632,24 +1719,18 @@ def _overlap_relation(girls, gi, scale, crop, dets, chosen):
         gy = float(bb[1]) * scale
         return (gx, gy, gx + float(bb[2]) * scale, gy + float(bb[3]) * scale)
 
-    for gj, g in enumerate(girls):
-        if gj == gi:
-            continue
-        gb = _girl_box(g)
-        if gb is None:
-            continue
-        if gb[2] <= cx1 or gb[0] >= cx2 or gb[3] <= cy1 or gb[1] >= cy2:
-            continue
-        found = True
-        try:
-            _relate(float(g.get("dist")))
-        except (TypeError, ValueError):
-            pass
-
+    # Триггер - Detection: чужая фигура должна РЕАЛЬНО попадать в кроп.
+    # Пересечение 3D-боксов само по себе не считается: кропы могут
+    # пересекаться, а силуэта второй девушки в кропе нет - тогда промпт
+    # трогать нельзя (Qwen дорисует отсутствующую фигуру).
+    frac = 0.0
     for d in _others_in_crop(dets, chosen, crop):
-        found = True
+        # Чужая фигура = ТОЛЬКО наша девушка из манифеста. Любая другая
+        # детекция (например, женщина на постере) - не считается: иначе
+        # промпт начнёт "сохранять" постер, а Qwen его перерисует.
         dcx = (d[0] + d[2]) * 0.5
         dcy = (d[1] + d[3]) * 0.5
+        matched = None
         for gj, g in enumerate(girls):
             if gj == gi:
                 continue
@@ -1658,15 +1739,28 @@ def _overlap_relation(girls, gi, scale, crop, dets, chosen):
                 continue
             if (gb[0] - 8.0 <= dcx <= gb[2] + 8.0
                     and gb[1] - 8.0 <= dcy <= gb[3] + 8.0):
-                try:
-                    _relate(float(g.get("dist")))
-                except (TypeError, ValueError):
-                    pass
+                matched = g
                 break
-    return found, known_front
+        if matched is None:
+            continue
+        area = max(1.0, (d[2] - d[0]) * (d[3] - d[1]))
+        ix = min(d[2], cx2) - max(d[0], cx1)
+        iy = min(d[3], cy2) - max(d[1], cy1)
+        if ix <= 0.0 or iy <= 0.0:
+            continue
+        frac = max(frac, (ix * iy) / area)
+        if frac < OVERLAP_MIN_FRACTION:
+            continue
+        found = True
+        try:
+            _relate(float(matched.get("dist")))
+        except (TypeError, ValueError):
+            pass
+    return found, known_front, frac
 
 
-def girl_prompt(girl, base, overlap=False, other_in_front=None):
+def girl_prompt(girl, base, overlap=False, other_in_front=None, strong=True,
+                 hidden=False):
     """Промпт для конкретной девушки: базовый + "работа с залом" + занятие + жест.
 
     overlap=True - в кропе есть вторая фигура: берётся отдельная формулировка
@@ -1681,8 +1775,10 @@ def girl_prompt(girl, base, overlap=False, other_in_front=None):
     # Живая съёмка (кнопка в игре) сама собирает текст для девушки и кладёт его
     # в манифест (prompt_extra) - тогда промптом управляет игра, и ноду менять
     # больше не нужно. Ниже - запасной путь для обычных манифестов.
+    if hidden:
+        base = _hidden_prompt(base)
     if overlap:
-        base = _overlap_prompt(base, other_in_front)
+        base = _overlap_prompt(base, other_in_front, strong)
     activity = ACTIVITY.get(str(girl.get("anim", "")), "")
     extra = str(girl.get("prompt_extra", ""))
     if extra != "":
